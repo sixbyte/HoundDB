@@ -120,6 +120,8 @@ fn main() {
                     "--ignore-case" => o.ignore_case = true,
                     "--time" => time = true,
                     "--fields" => defs = Some(v().to_string()),
+                    "--temp" => o.temp = Some(v().into()),
+                    "--max-held" => o.max_held = v().parse().unwrap_or_else(|_| die("--max-held needs a number")),
                     "--lookups" => o.lookups = Some(v().into()),
                     "--threads" => o.threads = n(v()) as usize,
                     "--limit" => o.max_rows = match n(v()) as usize { 0 => usize::MAX, n => n },
@@ -194,7 +196,7 @@ fn main() {
   tail   <addr> [position|end] [store_id]                print a feed from a position on and keep following it
   merge  <store> [fan]                                   join adjacent parts until none are left to join
   find   <store> <text>.. | count <store> <key> <value>
-  search <store> <search> [--json] [--fields file] [--lookups dir] [--tz +09:00] [--now time] [--limit rows] [--ignore-case] [--timeout s] [--threads n] [--time]
+  search <store> <search> [--json] [--fields file] [--lookups dir] [--tz +09:00] [--now time] [--limit rows] [--ignore-case] [--timeout s] [--threads n] [--temp dir] [--max-held n] [--time]
                                                          filter and aggregate with an SPL-like language, see docs/search.md
   verify <log> <store> | dump <store> | info <store> | scrub <store> [replica]"),
     }

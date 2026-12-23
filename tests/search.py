@@ -10,7 +10,7 @@ def num(s):  # as Num::parse
 
 # --- a log of many shapes. Each line: raw bytes, fields, time
 N = 24000; L = []
-users = [f"user{i}" for i in range(40)] + ["Alice", "null", "a b", 'q"t', "back\\slash", "日本", "x/y", "10"]
+users = [f"user{i}" for i in range(40)] + ["Alice", "null", "a b", 'q"t', "back\\slash", "日本", "x/y", "10", "1e1"]
 def event(i):
     t = T0 + i * 40_000 + r.randrange(20000); k = r.random(); u = r.choice(users); ip = f"10.0.{r.randrange(3)}.{r.randrange(256)}"; n = r.choice([r.randrange(2000), r.randrange(10**17), 0])
     if k < .55:
@@ -345,11 +345,10 @@ def combined(i):
     if k < .7:
         kind = r.random(); cur = r.random() < .6; each = r.random() < .5; n = r.choice([1, 2, 5, 40]); span = r.choice([60, 600, 3600]); o = "" if cur else " current=false"; rev = kind > .7 and r.random() < .5
         fn = [(r.choice(fns[:7] if kind < .3 else fns), r.choice(["n", "user", "status", "ip", "f"])) for _ in range(2)]
-        q += " | head 3000"; rows = rows[:3000]
+        few = 1000 if kind < .3 else 3000; q += f" | head {few}"; rows = rows[:few]
         if kind > .7: q += f" | where isnotnull(_time) | sort 0 {'-' if rev else ''}_time"; rows = sorted((x for x in rows if x[2] is not None), key=lambda x: -x[2] if rev else x[2])
-        if kind < .3: o += ""
-        elif kind <= .7: o += f" window={n}" + (" global=f" if each else "")
-        else: o += f" time_window={span}s"
+        if .3 <= kind <= .7: o += f" window={n}" + (" global=f" if each else "")
+        elif kind > .7: o += f" time_window={span}s"
         w = []; seen = []; groups = {}
         for x in rows:
             g = group(x)
@@ -361,7 +360,6 @@ def combined(i):
             v = list(v); w.append([Fraction(x[3]), Fraction(len(v)), *(total(a, b, v) for a, b in fn)]); h.append(x); seen.append((g, x))
             if kind > .7: seen = [y for y in seen if abs(y[1][2] - x[2]) < span * 1000]
             elif kind > .3: seen = seen[-n:]
-        # A running sum of floats is not exact, and neither is the limit of what is tested here.
         return f"{q} | streamstats{o} count {' '.join(f'{a}({b}) as x{j}' for j, (a, b) in enumerate(fn))}" + (f" by {names}" if by else "") + " | table _pos count x0 x1", lambda a: differ(a, w), ()
     q2, f2 = expr(2); other = [x for x in L if f2(x)]
     if k < .85:
@@ -379,7 +377,18 @@ def combined(i):
             if x[1].get("user") is not None: m[x[1]["user"]] = m.get(x[1]["user"], 0) + 1
     w = [[u, Fraction(a[u]) if u in a else None, Fraction(b[u]) if u in b else None] for u in sorted(a.keys() | b.keys(), key=order)]
     return f'{q} | stats count as a by user | append [search {q2} | eval z="|]" | stats count as b by user] | stats sum(a) as a sum(b) as b by user', lambda x: differ(x, w), ()
-todo = [(folded if i % 10 == 9 else combined if i % 10 in (1, 6) else more_cases if i % 10 in (3, 7) else calc if i % 2 else case)(i) for i in range(rounds)]
+# --- more groups than may be in memory: temporary files must not change the answer
+def spilled(i):
+    fns = ["count", "sum", "avg", "min", "max", "dc", "range", "median", "values", "list", "first", "last", "earliest", "latest", "mode", "var", "stdevp"]; q, _ = expr(1); by = r.choice(["n", "n user", "_pos", "url", "ip user", "ip"])
+    q += " | stats count " + " ".join(f"{r.choice(fns)}({r.choice(['n', 'f', 'user', 'status', 'ip'])}) as x{j}" for j in range(3)) + f" by {by}"
+    if r.random() < .4: q += r.choice([" | where count > 1", " | eval y = count . \"!\"", " | rename x0 as z | fields - x1", " | search x1=1* OR x2=*"])
+    q += r.choice([" | head 40", " | sort 30 -count", " | sort -x2, count | head 25", " | sort x2 | head 7", " | stats count dc(x2) sum(count) max(x2)", " | stats count sum(count) by count", " | top 5 count", ""])
+    limit = () if q.endswith("count") or "head" in q or "sort" in q else ("--limit", "50"); base = []
+    def want(a):
+        if not base: base.append(search("onecell", q, *limit))
+        return None if a["truncated"] == base[0]["truncated"] else f"truncated {a['truncated']}", differ(a, [[Fraction(v) if isinstance(v, (int, float)) else v for v in x] for x in base[0]["rows"]])
+    return q, lambda a: next((x for x in want(a) if x), None), (*limit, "--temp", d, "--max-held", r.choice(["4000", "9000"]), "--threads", r.choice(["1", "4"]))
+todo = [(folded if i % 10 == 9 else combined if i % 10 in (1, 6) else spilled if i % 10 == 4 else more_cases if i % 10 in (3, 7) else calc if i % 2 else case)(i) for i in range(rounds)]
 with ThreadPoolExecutor(4) as ex:
     bad = [e for e in ex.map(lambda c: one(c[0], STORES, c[1], c[2]), todo) if e]
 if bad: print(len(bad), "of", rounds, "differ"); print("\n\n".join(bad[:4])); sys.exit(1)

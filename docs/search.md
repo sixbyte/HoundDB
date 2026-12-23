@@ -23,6 +23,7 @@ $H search store '| rex field=url "[?&]id=(?<id>\d+)" | dedup id | table _time us
 | `--limit rows` | rows in the answer, default 10,000; 0 = all |
 | `--ignore-case` | the search in front and `search` ignore the case of ASCII letters; `where` and `eval` never do |
 | `--lookups dir` | directory with the files for `lookup`; the default is `<store>/lookups` |
+| `--temp dir`, `--max-held n` | directory for [temporary files](#many-groups), default `$TMPDIR` or `/tmp`; rows and groups in memory, default 5 million |
 | `--timeout s`, `--threads n` | stop early; threads to use, default all processors |
 | `--json`, `--time` | JSON instead of tab-separated values; time and bytes read on stderr |
 
@@ -37,7 +38,7 @@ A search is a filter followed by commands, joined with `|`. Without a command th
 | Form | Meaning |
 |---|---|
 | `198.51.100.77`, `"New-InboxRule"` | lines with this text between delimiters, as in `find` |
-| `field=value`, `!=`, `<`, `<=`, `>`, `>=` | compared as numbers if both sides are numbers |
+| `field=value`, `!=`, `<`, `<=`, `>`, `>=` | `=` and `!=` compare the text as it is written; the others compare numbers if both sides are numbers. `where` always does |
 | `host=cdn*` | `*` stands for any text |
 | `ip=10.0.0.0/8` | an address in this network, or this very text |
 | `field IN (a, b*)` | one of these |
@@ -143,6 +144,12 @@ $H search store 'result!=success | sort _time | streamstats time_window=5m count
 
 Rows are in the order of arrival unless they are sorted. `values`, `list`, `mode` and percentiles need a window. These rows are all held in memory, at most 5 million.
 
+## Many groups
+
+`stats ... by session` can have more groups than fit into memory. From a million groups on, they go to temporary files and are put together piece by piece. What follows `stats` is applied to each piece as far as possible, so `| stats count by session | where count > 100` or `| stats count by session | sort 10 -count` work with any number of groups, as does a second `stats`.
+
+The files have no name in the directory, are readable only by the same user, and disappear with the search, even after a crash. A search that would leave less than 512 MB free there ends with an error. Example with one group for each of 1.9 million lines: 8.4 s and 1,044 MB when everything is held in memory, 2.5 s and 502 MB with files.
+
 ## Expressions
 
 `+ - * / %`, `.` joins texts, `= != < <= > >=`, `LIKE "u0%"`, `IN (1, 2)`, `AND`, `OR`, `NOT`, `( )`. Text stands in double quotes; field names with unusual characters, such as `-`, in single quotes.
@@ -198,7 +205,7 @@ time = time
 - Cost of `--ignore-case`, 1.1 million sign-ins: a field with a rare value 17 → 23 ms, a user 39 → 41 ms, a rare text anywhere in the line 15 → 230 ms. The factor grows with the store, because the map cannot leave out cells any more.
 - `dedup`, `first`, `last` and `list` follow the order of arrival, oldest first. SPL shows the newest first: write `sort -_time` in front, or use `latest`.
 - In expressions, a field name with `-` needs single quotes: `'user-agent'`.
-- `sort` has no limit of 10,000 rows. More than 5 million groups, distinct values or sorted rows is an error, never a partial answer.
+- `sort` has no limit of 10,000 rows. More than 5 million sorted rows, or distinct values in a few groups, is an error, never a partial answer. So are more than 5 million groups of `top`, `rare` and `timechart`; [`stats` has no such limit](#many-groups).
 - An unknown column after an aggregation is an error, not an empty result.
 - `null` in JSON counts as missing. JSON arrays and members written with a blank before the colon are not extracted.
 - JSON lines with four or more tabs are treated as tab-separated text.
@@ -212,17 +219,17 @@ Medians, warm cache, against DuckDB on typed Parquet (the faster of two row-grou
 
 | Aggregation | 1 thread, HoundDB / DuckDB | 4 threads |
 |---|---|---|
-| count by country | 0.4 / 6.7 ms | 0.4 / 3.8 ms |
-| failed sign-ins by user | 13.4 / 9.6 ms | 6.3 / 5.6 ms |
-| latency by app | 12.1 / 10.7 ms | 5.1 / 5.9 ms |
-| events per hour | 16.5 / 27.2 ms | 8.4 / 15.1 ms |
-| iPhone by user | 10.8 / 12.3 ms | 4.5 / 6.9 ms |
-| 5xx bytes by host | 64.8 / 37.1 ms | 29.4 / 21.5 ms |
-| bytes by user | 54.4 / 30.3 ms | 21.9 / 15.5 ms |
-| login URLs by host | 94.6 / 155.6 ms | 30.9 / 59.9 ms |
-| status per hour | 52.6 / 53.5 ms | 16.8 / 21.3 ms |
+| count by country | 0.4 / 8.0 ms | 0.5 / 4.9 ms |
+| failed sign-ins by user | 8.1 / 13.6 ms | 6.0 / 8.6 ms |
+| latency by app | 10.2 / 14.7 ms | 5.1 / 7.6 ms |
+| events per hour | 16.6 / 29.0 ms | 9.0 / 16.7 ms |
+| iPhone by user | 10.4 / 14.7 ms | 5.0 / 8.5 ms |
+| 5xx bytes by host | 87.2 / 45.2 ms | 38.2 / 28.1 ms |
+| bytes by user | 76.1 / 38.4 ms | 32.3 / 22.3 ms |
+| login URLs by host | 128.8 / 192.0 ms | 40.0 / 79.3 ms |
+| status per hour | 72.6 / 59.8 ms | 27.5 / 34.1 ms |
 
-HoundDB is slower where a column has many different values that all must be decoded: bytes per user or host. It reads the original lines' values, while Parquet holds separate typed columns.
+HoundDB is slower on the proxy log where columns with many different values must be decoded completely, bytes per user or host: about half as fast as DuckDB on one thread. The columns are stored once per shape of line, in 640 small pieces per column here, and unpacking those takes most of the time. `status per hour` is slower on one thread only.
 A search used at most 22 MB of memory in these tests; DuckDB used 71 to 131 MB, of which about 60 MB is an idle Python process with DuckDB.
 
 `tests/search.py` compares random searches with a plain Python evaluation, on sealed, unsealed and mixed stores.
@@ -238,7 +245,7 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 | 書き方 | 意味 |
 |---|---|
 | `198.51.100.77`、`"New-InboxRule"` | 区切り文字で囲まれたこの文字列を含む行（`find` と同じ） |
-| `field=value`、`!=`、`<`、`<=`、`>`、`>=` | 両方が数値なら数値として比較 |
+| `field=value`、`!=`、`<`、`<=`、`>`、`>=` | `=` と `!=` は書かれたとおりの文字列で比較。ほかは、両方が数値なら数値として比較。`where` は常に後者 |
 | `host=cdn*` | `*` は任意の文字列 |
 | `ip=10.0.0.0/8` | このネットワークに含まれるアドレス、またはこの文字列そのもの |
 | `field IN (a, b*)` | いずれかに一致 |
@@ -322,6 +329,8 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 
 `values`、`list`、`mode`、パーセンタイルには `window` か `time_window` が必要です。
 
+**グループが多い集計**：`stats ... by session` のグループが100万を超えると、一時ファイルに分けて少しずつまとめます。続く `where`、件数付きの `sort`、2つ目の `stats` なども分割したまま処理するため、グループ数に上限はありません。一時ファイルは名前を持たず、同じ利用者しか読めず、検索が終われば（異常終了でも）消えます。置き場所は `--temp`（標準は `$TMPDIR` か `/tmp`）で、空きが512MBを切る場合はエラーになります。190万行をすべて別グループにした例では、全部をメモリに置くと8.4秒・1,044MB、ファイルを使うと2.5秒・502MBでした。
+
 **式**：使える演算子と関数は[上の表](#expressions)のとおりです。文字列は二重引用符、`-` などを含む項目名は一重引用符で囲みます。
 
 - 値のない項目との計算は「値なし」です。比較は真でも偽でもないため、`where NOT a=1` では `a` のない行は出ません（先頭の絞り込みの `NOT a=1` では出ます）。
@@ -338,7 +347,7 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 - `--ignore-case` がなければ、値の**大文字と小文字を区別します**（SPLの検索は常に区別しません）。区別しない検索では、値に英字があるとセルを読み飛ばせません。
 - `--ignore-case` の影響（サインイン113万件）：まれな値の項目の検索は17→23ms、ユーザーの検索は39→41ms、行全体からのまれな文字列の検索は15→230msです。セルを読み飛ばせないため、ストアが大きいほど差は広がります。
 - `dedup`、`first`、`last`、`list` は到着順（古い順）です。SPLは新しい順なので、合わせるには前に `sort -_time` を書くか、`latest` を使います。
-- `sort` に1万行の上限はありません。グループ、異なる値、並べ替える行が500万を超えるとエラーになり、途中までの結果は返しません。
+- `sort` に1万行の上限はありません。並べ替える行、少数のグループ内の異なる値、`top`・`rare`・`timechart` のグループが500万を超えるとエラーになり、途中までの結果は返しません。`stats` のグループ数に上限はありません。
 - 集計後に存在しない列を指定するとエラーになります。
 - JSONの `null` は「値なし」として扱います。配列と、コロンの前に空白がある項目は取り出しません。
 - タブを4つ以上含むJSON行は、タブ区切りの文字列として扱います。
@@ -346,4 +355,4 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 - `transaction` はありません。複数のログの順序を追う処理は HoundTrace が担当します。
 - 検索用のネットワーク窓口と利用者ごとの権限は、まだありません。
 
-**速度**：[上の表](#speed)のとおりです。結果はDuckDBと一致します。値の種類が多い列をすべて読む集計（ユーザー別・ホスト別の通信量）では、DuckDBのほうが速くなります。検索時の最大メモリは、この試験では22MB以下でした。
+**速度**：[上の表](#speed)のとおりです。結果はDuckDBと一致します。9つのうち、4スレッドでは7つ、1スレッドでは6つがDuckDBより速いか同等です。プロキシログで値の種類が多い列をすべて読む集計（ユーザー別・ホスト別の通信量）は、1スレッドでDuckDBの半分ほどの速さです。列を行の形ごとに分けて保存しているため、細かいブロックの展開に時間がかかります。検索時の最大メモリは、この試験では22MB以下でした。

@@ -22,6 +22,14 @@ impl Num {
             let n = whole as i128 * NANO + nano;
             return Some(Num::exact(if neg { -n } else { n }));
         }
+        // 1e3 is the same number as 1000.
+        if let Some((m, e)) = s.split_once(['e', 'E']) {
+            let (i, f) = m.split_once('.').unwrap_or((m, ""));
+            if let (true, Ok(e)) = (digits(i) && digits(f) && !i.is_empty() && i.len() + f.len() <= 18 && !m.ends_with('.'), e.parse::<i32>()) {
+                let shift = e.saturating_add(9 - f.len() as i32);
+                if (0..=18).contains(&shift) { let n = format!("{i}{f}").parse::<i128>().ok()? * 10i128.pow(shift as u32); return Some(Num::exact(if neg { -n } else { n })) }
+            }
+        }
         let x: f64 = s.parse().ok()?;
         x.is_finite().then_some(Num::F(if neg { -x } else { x }))
     }
@@ -30,7 +38,11 @@ impl Num {
     pub fn f64(self) -> f64 { match self { Num::I(i) => i as f64, Num::D(d) => d as f64 / 1e9, Num::F(f) => f } }
     pub fn cmp(self, o: Num) -> Ordering {
         if let (Num::I(a), Num::I(b)) = (self, o) { return a.cmp(&b) }
-        self.f64().partial_cmp(&o.f64()).unwrap_or(Ordering::Equal).then_with(|| match (self.nano(), o.nano()) { (Some(a), Some(b)) => a.cmp(&b), (a, b) => a.is_none().cmp(&b.is_none()) })
+        self.f64().partial_cmp(&o.f64()).unwrap_or(Ordering::Equal).then_with(|| {
+            // Next to an exact number, a float counts as the nearest exact one.
+            let n = |x: Num| match x { Num::F(f) if f.fract() == 0.0 => (f as i128).saturating_mul(NANO), Num::F(f) => (f * 1e9).round() as i128, x => x.nano().unwrap() };
+            if let (Num::F(_), Num::F(_)) = (self, o) { Ordering::Equal } else { n(self).cmp(&n(o)) }
+        })
     }
 }
 impl std::fmt::Display for Num {
