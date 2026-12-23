@@ -82,7 +82,7 @@ impl V {
     fn cmp_as(&self, a: Option<Num>, o: &V, b: Option<Num>) -> Ordering {
         let rank = |v: &V, n: &Option<Num>| if v.is_null() { 2 } else { n.is_none() as u8 };
         // "1" and "1.0" are equal as numbers: the text decides, so that the order is always the same.
-        rank(self, &a).cmp(&rank(o, &b)).then_with(|| if let (Some(a), Some(b)) = (a, b) { a.cmp(b) } else { Ordering::Equal }).then_with(|| match (self, o) { (V::Str(a), V::Str(b)) => a.cmp(b), (V::List(_), _) | (_, V::List(_)) => self.text().cmp(&o.text()), _ => Ordering::Equal })
+        rank(self, &a).cmp(&rank(o, &b)).then_with(|| if let (Some(a), Some(b)) = (a, b) { a.cmp(b) } else { Ordering::Equal }).then_with(|| match (self, o) { (V::Str(a), V::Str(b)) => a.cmp(b), (V::List(_), _) | (_, V::List(_)) | (V::Str(_), V::Num(_)) | (V::Num(_), V::Str(_)) => self.text().cmp(&o.text()), _ => Ordering::Equal })
     }
     fn key(&self, o: &mut Vec<u8>) {
         match self {
