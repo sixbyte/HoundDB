@@ -8,6 +8,10 @@ const MAGIC: &[u8; 4] = b"RSM1";
 type FileRef = (String, u64, [u8; 32]);
 #[derive(Clone, Default)]
 pub struct Part { pub name: String, pub raw: u64, pub rows: u64, pub open_end: bool, pub files: Vec<FileRef>, skip_merge: bool }
+impl Part {
+    /// Length in the log stream, where a missing final newline is always filled in.
+    pub fn stream_len(&self) -> u64 { self.raw + self.open_end as u64 }
+}
 #[derive(Clone, Default)]
 pub struct Manifest {
     pub gen: u64,
@@ -64,8 +68,17 @@ impl Manifest {
     /// The newest generation counts. It is written twice; if both copies are damaged we stop
     /// rather than fall back to an older generation and silently lose data.
     pub fn load(dir: &Path) -> Result<Option<Manifest>, String> {
+        loop {
+            let before = list(dir);
+            let r = Self::load_once(dir, &before);
+            // A commit deletes the previous generation, possibly while we were reading it: look again.
+            let names = |v: Vec<String>| { let mut v: Vec<_> = v.into_iter().filter(|n| n.starts_with("MANIFEST-")).collect(); v.sort_unstable(); v };
+            if r.is_ok() || names(before) == names(list(dir)) { return r }
+        }
+    }
+    fn load_once(dir: &Path, names: &[String]) -> Result<Option<Manifest>, String> {
         let gen = |n: &str| u64::from_str_radix(n.strip_prefix("MANIFEST-")?.split('.').next()?, 16).ok();
-        let names: Vec<String> = list(dir).into_iter().filter(|n| !n.ends_with(".tmp")).collect();
+        let names: Vec<&String> = names.iter().filter(|n| !n.ends_with(".tmp")).collect();
         let Some(top) = names.iter().filter_map(|n| gen(n)).max() else {
             return if names.iter().any(|n| n.starts_with("part-") || n.starts_with("merge-") || n.starts_with("wal-")) { Err("manifest is missing".into()) } else { Ok(None) };
         };
@@ -78,7 +91,7 @@ impl Manifest {
 }
 fn mname(g: u64, c: &str) -> String { format!("MANIFEST-{g:016x}.{c}") }
 fn list(dir: &Path) -> Vec<String> { std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default() }
-fn wals(dir: &Path) -> Vec<u64> {
+pub fn wals(dir: &Path) -> Vec<u64> {
     let mut v: Vec<u64> = list(dir).iter().filter_map(|n| u64::from_str_radix(n.strip_prefix("wal-")?, 16).ok()).collect();
     v.sort_unstable();
     v
@@ -220,13 +233,18 @@ impl Writer {
         }
     }
     pub fn merge_name(&self) -> String { format!("merge-{:016x}", self.man.gen + 1) }
-    /// Append a whole file as one part, atomically.
-    pub fn ingest(&mut self, log: &Path) -> Built {
+    /// Append a whole file as one part, atomically. Batches that were received earlier are sealed first:
+    /// readers of the feed may have seen them already, so nothing may be inserted before them.
+    pub fn ingest(&mut self, log: &Path) -> Result<Built, String> {
+        if self.man.receiving {
+            let (old, _) = self.recover()?;
+            if old.iter().any(|&n| std::fs::metadata(self.dir.join(wal::name(n))).is_ok_and(|m| m.len() > 0)) { for n in old { self.seal(n)?; } }
+        }
         let b = self.add(disk::must(File::open(log), "open", log), true);
         disk::sync_dir(&self.dir);
         self.commit();
         self.clean(false);
-        b
+        Ok(b)
     }
     /// Receive logs left by the previous run, repaired where the tail was torn. Also the last batch per client.
     pub fn recover(&self) -> Result<(Vec<u64>, BTreeMap<u64, u64>), String> {

@@ -12,6 +12,7 @@ echo "== crash tests"
 ./target/release/crash power 2000 1 2>/dev/null; ./target/release/crash rot 1500 1 2>/dev/null; ./target/release/crash rot 1500 1 3 2>/dev/null
 for k in wal dir part manifest; do ./target/release/crash power 200 1 $k 2>/dev/null; done
 python3 tests/kill.py 1
+echo "== feed"; python3 tests/feed.py 1
 echo "== receiving"; python3 bench/receive.py
 echo "== boundaries"; python3 tests/boundary.py
 echo "== merging"; python3 bench/merge.py data/signin.log 192.0.2.99 deadbeef-0000-4000-8000-00000000beef 198.51.100.77
