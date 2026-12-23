@@ -34,21 +34,27 @@ fn parse(b: &[u8], seed: u64) -> Option<(Rec<'_>, u64, usize)> {
     (digest(seed, &b[..32], d) == u(32)).then(|| (Rec { client: u(8), seq: u(16), data: d }, u(24), HEAD + n))
 }
 /// Returns the valid records and the length they cover. Err: acknowledged data is damaged.
-pub fn scan(b: &[u8], seed: u64, last: bool) -> Result<(Vec<Rec<'_>>, usize), String> {
-    let (mut v, mut p) = (vec![], 0);
-    while let Some((r, _, n)) = parse(&b[p..], seed) {
-        if r.seq > 0 { v.push(r) }
+pub fn scan(b: &[u8], seed: u64, last: bool) -> Result<(Vec<Rec<'_>>, usize), String> { scan_at(b, 0, seed, last).map(|x| (x.recs, x.len)) }
+/// Part of a receive log: `ends` holds the file offset behind each record, `synced` the highest offset
+/// that a record in it proves to be durable.
+pub struct Scan<'a> { pub recs: Vec<Rec<'a>>, pub ends: Vec<u64>, pub len: usize, pub synced: u64 }
+/// Like `scan`, for bytes `b` that start at a record at file offset `at`.
+pub fn scan_at(b: &[u8], at: u64, seed: u64, last: bool) -> Result<Scan<'_>, String> {
+    let (mut v, mut ends, mut p, mut durable) = (vec![], vec![], 0, 0);
+    while let Some((r, s, n)) = parse(&b[p..], seed) {
         p += n;
+        durable = s.max(durable);
+        if r.seq > 0 { v.push(r); ends.push(at + p as u64) }
     }
     if p < b.len() {
-        if !last { return Err(format!("damaged record at {p}")) }
+        if !last { return Err(format!("damaged record at {}", at + p as u64)) }
         for q in memchr::memmem::find_iter(&b[p..], &MAGIC.to_le_bytes()) {
             if let Some((_, synced, _)) = parse(&b[p + q..], seed) {
-                if synced > p as u64 { return Err(format!("damaged record at {p}, before data that was already durable")) }
+                if synced > at + p as u64 { return Err(format!("damaged record at {}, before data that was already durable", at + p as u64)) }
             }
         }
     }
-    Ok((v, p))
+    Ok(Scan { recs: v, ends, len: p, synced: durable })
 }
 pub fn name(n: u64) -> String { format!("wal-{n:016x}") }
 /// Discard a torn tail and make the surviving records durable before anyone relies on them.

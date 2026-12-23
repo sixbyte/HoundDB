@@ -160,6 +160,15 @@ $H serve store2 127.0.0.1:7000 [part_mb] [cell_mb] [max_age_s] [merge_fan]
 $H send  127.0.0.1:7000 1 data/signin.log                  # 1 = client id
 ```
 
+Handing all lines on to another program, such as a correlation engine, in order and resumable at any position:
+
+```sh
+$H feed store2 127.0.0.1:7001
+$H tail 127.0.0.1:7001 [position|end] [store_id]
+```
+
+The protocol and the rules for a reader are in [docs/feed.md](docs/feed.md).
+
 Exit code 2 means that the answer is incomplete because stored data is damaged.
 
 To run the tests and the comparison again:
@@ -243,6 +252,7 @@ The 551 MB sign-in log received as 324 small parts (64 KB cells, to imitate a la
 - One machine only: no replication. A lost disk loses the store unless you keep a copy.
 - The map is the largest overhead for small logs with many unique ids (42 % of the Zeek store).
 - The receiver has no authentication or encryption. Keep it on localhost or behind a trusted proxy.
+- The feed has no authentication or encryption either, and it gives every log to whoever can connect.
 - Correlation runs when a log is sealed (128 MB or 60 s by default), not on arrival.
 - Checksums detect accidents, not an attacker with write access. Use write-once storage for evidence.
 - Not detected: deleting the newest log while an older one still waits to be sealed, and removing exactly the last records of a log within about 50 ms of their arrival. Not tested: a full disk, failing hardware that lies about syncs.
@@ -388,7 +398,9 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 
 ### 使い方
 
-コマンドは上の [Usage](#usage) と同じです。`pip install duckdb xxhash && bench/run.sh` で、試験と比較を再実行できます。
+コマンドは上の [Usage](#usage) と同じです。
+`feed` は、相関エンジンなど別のプログラムに全行を順番どおりに渡す配信口です。任意の位置から続きを読めます。仕様は [docs/feed.md](docs/feed.md#日本語) にあります。
+`pip install duckdb xxhash && bench/run.sh` で、試験と比較を再実行できます。
 終了コード2は、保存データの破損により結果が不完全であることを示します。
 
 ### その他の計測
@@ -464,6 +476,7 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 - 1台構成で、複製機能はありません。複製がなければ、ディスクの故障でストアを失います。
 - 固有IDの多い小さなログでは、地図層の割合が大きくなります（Zeekでは容量の42%）。
 - 受信口に認証と暗号化はありません。localhostか、信頼できるプロキシの内側で使ってください。
+- 配信口（`feed`）にも認証と暗号化はなく、接続できる相手は全ログを読めます。
 - 相関はログの変換時（標準で128MBまたは60秒ごと）に動きます。受信直後ではありません。
 - チェックサムは事故を検出しますが、書き込み権限を持つ攻撃者は防げません。証拠には書き換え不可のストレージを使ってください。
 - 検出できないもの：古いログの変換待ち中に最新ログだけを削除した場合と、受信後約50ミリ秒以内に末尾の記録だけが消えた場合。未試験：ディスク満杯、確定を偽るハードウェア。

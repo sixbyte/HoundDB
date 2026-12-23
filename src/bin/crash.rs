@@ -4,8 +4,9 @@
 //! keep synced data, and drop, tear or reorder everything that was not synced. Then recover and compare
 //! with what clients were told. `skip` removes one kind of sync from the record (wal, dir, part, manifest)
 //! to show that the test would notice a missing one.
+//! A feed reader follows the store until the cut: nothing it was given may be lost or change place afterwards.
 //! `crash rot <flips> <seed>`: damage one place at a time; every answer must be right or flagged.
-use hounddb::{db::*, disk::{self, Op}, server, timeline};
+use hounddb::{db::*, disk::{self, Op}, feed, server, timeline};
 use std::{collections::{BTreeMap, HashMap}, net::TcpListener, panic, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
 
 struct R(u64);
@@ -179,6 +180,32 @@ fn check(root: &Path, clients: &[Vec<Vec<u8>>], acked: &HashMap<u64, u64>, pos: 
     }
     Ok(())
 }
+/// Everything the feed hands out from a position on, and why it stopped, if it did.
+fn read_feed(root: &Path, from: u64) -> (Vec<u8>, Option<feed::Stop>) {
+    let mut all = vec![];
+    let r = (|| {
+        let mut f = feed::Reader::open(root, from)?;
+        while let Some((at, b)) = f.next(30_000)? {
+            assert!(at == from + all.len() as u64 && b.ends_with(b"\n"));
+            all.extend_from_slice(b);
+        }
+        Ok(())
+    })();
+    (all, r.err())
+}
+/// What a reader got before the failure must still be the beginning of the stream, and the rest must follow
+/// from any line on.
+fn check_feed(root: &Path, before: &[u8], r: &mut R) -> Result<(), String> {
+    let mut all = vec![];
+    Db::open(root)?.dump(|b| all.extend_from_slice(b));
+    if !all.starts_with(before) { return Err(format!("feed handed out {} bytes that did not survive", before.len())) }
+    let at = memchr::memrchr(b'\n', &all[..r.n(all.len())]).map_or(0, |x| x + 1);
+    for p in [0, before.len(), at] {
+        let (got, e) = read_feed(root, p as u64);
+        if e.is_some() || got != all[p..] { return Err(format!("feed from {p} differs: {} bytes instead of {}, {e:?}", got.len(), all.len() - p)) }
+    }
+    Ok(())
+}
 fn acked(ops: &[Op]) -> HashMap<u64, u64> {
     let mut m = HashMap::new();
     for o in ops { if let Op::Ack(c, s) = o { let e = m.entry(*c).or_insert(0); *e = (*s).max(*e) } }
@@ -204,7 +231,7 @@ fn power(states: usize, seed: u64, skip: Option<&str>) {
     }
     let merges = ops.iter().filter(|o| matches!(o, Op::Mkdir(p) if p.file_name().unwrap().to_string_lossy().starts_with("merge-"))).count();
     let parts = ops.iter().filter(|o| matches!(o, Op::Rename(..))).count() / 2;
-    let (mut fail, mut kinds, mut first) = (0, [0usize; 3], String::new());
+    let (mut fail, mut kinds, mut first, mut fed) = (0, [0usize; 3], String::new(), 0);
     for i in 0..states {
         // Cut anywhere, including right between two operations of a commit.
         let cut = r.n(ops.len() + 1);
@@ -214,6 +241,11 @@ fn power(states: usize, seed: u64, skip: Option<&str>) {
         let kind = r.n(3);
         kinds[kind] += 1;
         let res = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<(), String> {
+            // A reader follows the live store up to the moment of the failure.
+            sim.killed(&root);
+            let before = if Manifest::load(&root)?.is_some() { read_feed(&root, 0) } else { Default::default() };
+            if let Some(e) = before.1 { return Err(format!("feed: {e:?}")) }
+            fed += !before.0.is_empty() as usize;
             if kind == 0 { sim.power(&root, &mut r) } else {
                 // Second failure during recovery: after a process kill (1) or after a power loss (2).
                 if kind == 1 { sim.killed(&root) } else {
@@ -238,14 +270,15 @@ fn power(states: usize, seed: u64, skip: Option<&str>) {
             let any = Manifest::load(&root)?.is_some();
             if any { check(&root, &clients, &a, None).map_err(|e| format!("before recovery: {e}"))? }
             let pos = recover(&root, cfg.cell)?;
-            check(&root, &clients, &a, Some(&pos))
+            check(&root, &clients, &a, Some(&pos))?;
+            check_feed(&root, &before.0, &mut r)
         }));
         disk::trace_stop();
         let e = match res { Ok(Ok(())) => continue, Ok(Err(e)) => e, Err(_) => "panic".into() };
         fail += 1;
         if first.is_empty() { first = format!("state {i}, cut {cut}/{}, kind {kind}: {e}", ops.len()) }
     }
-    println!("power loss{}: operations={} commits={parts} merges={merges} states={states} (single={}, kill+power={}, power+power={}) failures={fail}{}", skip.map_or(String::new(), |s| format!(" with {s} syncs removed")), ops.len(), kinds[0], kinds[1], kinds[2], if fail > 0 { format!(" first: {first}") } else { String::new() });
+    println!("power loss{}: operations={} commits={parts} merges={merges} states={states} (single={}, kill+power={}, power+power={}) feeds={fed} failures={fail}{}", skip.map_or(String::new(), |s| format!(" with {s} syncs removed")), ops.len(), kinds[0], kinds[1], kinds[2], if fail > 0 { format!(" first: {first}") } else { String::new() });
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
     if (fail > 0) != skip.is_some() { std::process::exit(1) }
 }
@@ -261,7 +294,7 @@ fn rot(flips: usize, seed: u64, fan: usize) {
     let tokens = ["c1-3-0-", "c2-149-1-"].iter().map(|p| { let l = clients.iter().flatten().flat_map(|b| b.split(|&c| c == b'\n')).find(|l| memchr::memmem::find(l, p.as_bytes()).is_some()).unwrap(); let a = memchr::memmem::find(l, p.as_bytes()).unwrap(); l[a..a + memchr::memchr(b'"', &l[a..]).unwrap()].to_vec() }).chain([b"New-InboxRule".to_vec(), b"absent-token".to_vec()]).collect::<Vec<_>>();
     type Ans = (Vec<u8>, Vec<Vec<Vec<u8>>>, u64, Vec<(String, timeline::Verdict)>);
     /// Each answer with a flag: was damage reported?
-    fn ask(root: &Path, tokens: &[Vec<u8>]) -> Result<(Ans, [bool; 4]), String> {
+    fn ask(root: &Path, tokens: &[Vec<u8>]) -> Result<(Ans, [bool; 4], (Vec<u8>, bool)), String> {
         let db = Db::open(root)?;
         let mut d = vec![];
         let b0 = !db.dump(|x| d.extend_from_slice(x)).is_empty();
@@ -270,10 +303,17 @@ fn rot(flips: usize, seed: u64, fan: usize) {
         let (n, _, c) = db.count("event", b"New-InboxRule");
         let h = db.hunt(Some(timeline::RULE));
         let b3 = h.is_err();
-        Ok(((d, f.into_iter().map(|x| x.lines).collect(), n, h.map(|x| x.0).unwrap_or_default()), [b0, b1, !c.is_empty(), b3]))
+        // Read on behind each damaged stretch, as a reader that accepts the gap would.
+        let (mut fed, mut gap, mut from) = (vec![], false, 0);
+        loop {
+            let (b, e) = read_feed(root, from);
+            fed.extend(b);
+            match e { None => break, Some(e) => { gap = true; if e.next <= e.at { break } from = e.next } }
+        }
+        Ok(((d, f.into_iter().map(|x| x.lines).collect(), n, h.map(|x| x.0).unwrap_or_default()), [b0, b1, !c.is_empty(), b3], (fed, gap)))
     }
-    let (want, flags) = ask(&root, &tokens).unwrap();
-    assert!(flags == [false; 4] && want.0.len() == clients.iter().flatten().map(|b| b.len()).sum::<usize>());
+    let (want, flags, fed) = ask(&root, &tokens).unwrap();
+    assert!(fed == (want.0.clone(), false) && flags == [false; 4] && want.0.len() == clients.iter().flatten().map(|b| b.len()).sum::<usize>());
     let mut files = vec![];
     let mut stack = vec![root.clone()];
     while let Some(d) = stack.pop() { for e in std::fs::read_dir(d).unwrap().flatten() { if e.path().is_dir() { stack.push(e.path()) } else if e.file_name() != "LOCK" && e.metadata().unwrap().len() > 0 { files.push(e.path()) } } }
@@ -290,7 +330,10 @@ fn rot(flips: usize, seed: u64, fan: usize) {
         match panic::catch_unwind(|| ask(&root, &tokens)) {
             Err(_) => { panics += 1; *seen.entry(format!("panic {name}")).or_default() += 1 }
             Ok(Err(_)) => refused += 1,
-            Ok(Ok((a, b))) => {
+            Ok(Ok((a, b, (fed, gap)))) => {
+                // An unreadable end of the newest log looks like data that is still being written: the feed waits there.
+                let fine = if gap { let mut w = want.0.split_inclusive(|&c| c == b'\n'); fed.split_inclusive(|&c| c == b'\n').all(|l| w.any(|x| x == l)) } else { fed == want.0 || name.starts_with("wal-") && want.0.starts_with(&fed) };
+                if !fine { wrong += 1; *seen.entry(format!("wrong feed {name} gap {gap} kind {kind}")).or_default() += 1; }
                 let ok = [a.0 == want.0, a.1 == want.1, a.2 == want.2, a.3 == want.3];
                 if (0..4).any(|k| !ok[k] && !b[k]) { wrong += 1; *seen.entry(format!("wrong {name} {ok:?} {b:?} kind {kind}")).or_default() += 1 } else if b.contains(&true) { flagged += 1 } else { silent_ok += 1 }
             }

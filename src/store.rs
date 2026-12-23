@@ -325,7 +325,9 @@ fn add(s: &mut Summary, k: &[u8], v: Option<(&[u8], u64)>) {
 }
 
 struct Files { map: F, tl: F, tldir: F, sum: F }
-struct CellPos { base: u64, rules: Blk }
+/// `raw`: bytes of log in the cell, final newline included. 0 in parts written before this was recorded.
+#[derive(Clone, Copy)]
+struct CellPos { base: u64, rules: Blk, raw: u64 }
 
 /// What a finished part contributes to the manifest.
 pub struct Built { pub raw: u64, pub rows: u64, pub open_end: bool, pub files: Vec<(String, u64, [u8; 32])>, pub alerts: Vec<([u8; 16], i64)> }
@@ -497,7 +499,7 @@ pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, liv
         let rules = Rules { rows: lines.len() as u32, order, raw_rows: rn, rawb: out.put(&rb), classes, groups }.write();
         let b = out.put(&rules);
         nrules += b.len as u64;
-        cells.push(CellPos { base: out.base, rules: b });
+        cells.push(CellPos { base: out.base, rules: b, raw: end as u64 });
         let mut keys = keys.k;
         keys.sort_unstable(); keys.dedup(); keys.shrink_to_fit();
         npend += keys.len();
@@ -551,6 +553,8 @@ fn write_dir(open_end: bool, seed: u64, cells: &[CellPos], segs: &[Seg]) -> Vec<
         [s.m, s.off, s.runs.len() as u64].iter().for_each(|&x| put_var(&mut d, x));
         s.runs.iter().for_each(|r| { put_var(&mut d, r.0); put_var(&mut d, r.1) });
     }
+    // Optional last section, so parts with and without it can be read by the same code.
+    if cells.iter().all(|c| c.raw > 0) { cells.iter().for_each(|c| put_var(&mut d, c.raw)) }
     d
 }
 
@@ -626,8 +630,9 @@ impl Store {
         let mut base = 0;
         s.open_end = b[0] == 1;
         s.seed = get_var(&b, p);
-        s.cells = (0..get_var(&b, p)).map(|_| { base += get_var(&b, p); CellPos { base, rules: Blk { off: get_var(&b, p), len: get_var(&b, p) as u32, raw: get_var(&b, p) as u32, sum: get_var(&b, p) as u32 } } }).collect();
+        s.cells = (0..get_var(&b, p)).map(|_| { base += get_var(&b, p); CellPos { base, rules: Blk { off: get_var(&b, p), len: get_var(&b, p) as u32, raw: get_var(&b, p) as u32, sum: get_var(&b, p) as u32 }, raw: 0 } }).collect();
         s.segs = (0..get_var(&b, p)).map(|_| { let (m, off, n) = (get_var(&b, p), get_var(&b, p), get_var(&b, p)); Seg { m, off, runs: (0..n).map(|_| (get_var(&b, p), get_var(&b, p))).collect() } }).collect();
+        if *p < b.len() { s.cells.iter_mut().for_each(|c| c.raw = get_var(&b, p)) }
         // A cell outside every filter would be invisible to searches.
         let mut runs: Vec<(u64, u64)> = s.segs.iter().flat_map(|g| g.runs.iter().copied()).collect();
         runs.sort_unstable();
@@ -757,7 +762,19 @@ impl Store {
         let mut bad = vec![];
         let mut buf = vec![];
         for ci in 0..self.cells.len() {
-            let r = guard(|| {
+            match self.decode_cell(ci, &mut buf) {
+                Ok(()) => { if self.open_end && ci + 1 == self.cells.len() { buf.pop(); } sink(&buf) }
+                Err(e) => bad.push(e),
+            }
+        }
+        bad
+    }
+    pub fn cell_count(&self) -> usize { self.cells.len() }
+    /// Bytes of log in a cell, final newline included. None: written before sizes were recorded.
+    pub fn cell_raw(&self, ci: usize) -> Option<u64> { Some(self.cells[ci].raw).filter(|&n| n > 0) }
+    /// Rebuild one cell as complete lines. A missing final newline of the log is always added here.
+    pub fn decode_cell(&self, ci: usize, buf: &mut Vec<u8>) -> Result<(), String> {
+        guard(|| {
             let c = self.enter(ci);
             let order = if c.order.raw == 0 { vec![1; c.rows as usize] } else { unplanes(&self.blk(c.order), c.rows as usize) };
             let raw = self.blk(c.rawb);
@@ -773,11 +790,7 @@ impl Store {
                 }
                 buf.push(b'\n');
             }
-            if self.open_end && ci + 1 == self.cells.len() { buf.pop(); }
-            });
-            match r { Ok(()) => sink(&buf), Err(e) => bad.push(format!("cell {ci} of {e}")) }
-        }
-        bad
+        }).map_err(|e| format!("cell {ci} of {e}"))
     }
 
     /// Cells that may contain every one of `toks` (delimiter-free pieces).
@@ -985,7 +998,7 @@ pub fn merge(src: &[Store], dir: &Path) -> Result<Built, String> {
             assert!(!s.open_end || std::ptr::eq(s, &src[src.len() - 1]));
             let base = out.pos;
             first.push(cells.len() as u64);
-            cells.extend(s.cells.iter().map(|c| CellPos { base: base + c.base, rules: c.rules }));
+            cells.extend(s.cells.iter().map(|c| CellPos { base: base + c.base, ..*c }));
             // Verify while copying, so that damage is not passed on under a fresh checksum.
             let (mut h, mut at, len) = (<sha2::Sha256 as sha2::Digest>::new(), 0, s.files.iter().find(|f| f.0 == "cells.bin").unwrap().1);
             while at < len {

@@ -1,4 +1,4 @@
-use hounddb::{db::*, server, timeline};
+use hounddb::{db::*, feed, server, timeline};
 use std::{io::Write, path::Path, sync::{atomic::AtomicBool, Arc}, time::{Duration, Instant}};
 
 fn die(e: impl std::fmt::Display) -> ! { eprintln!("error: {e}"); std::process::exit(1) }
@@ -24,7 +24,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let num = |i: usize, d: f64| a.get(i).map_or(d, |x| x.parse().unwrap_or_else(|_| die(format!("bad number: {x}"))));
     match (a.get(1).map(|s| s.as_str()), a.len()) {
-        (Some("ingest"), 4..) => { Writer::open(Path::new(&a[3]), (num(4, 16.0) * 1048576.0) as usize).unwrap_or_else(|e| die(e)).ingest(Path::new(&a[2])); }
+        (Some("ingest"), 4..) => { Writer::open(Path::new(&a[3]), (num(4, 16.0) * 1048576.0) as usize).unwrap_or_else(|e| die(e)).ingest(Path::new(&a[2])).unwrap_or_else(|e| die(e)); }
         (Some("serve"), 4..) => {
             let l = std::net::TcpListener::bind(&a[3]).unwrap_or_else(|e| die(e));
             let cfg = server::Cfg { part: (num(4, 128.0) * 1048576.0) as u64, cell: (num(5, 16.0) * 1048576.0) as usize, age: Duration::from_secs_f64(num(6, 60.0)), fan: num(7, 8.0) as usize, verbose: true };
@@ -36,6 +36,34 @@ fn main() {
             let t = Instant::now();
             let r = server::send(&a[2], num(3, 0.0) as u64, &server::batches(&d, (num(5, 1024.0) * 1024.0) as usize), num(6, 8.0) as u64, &AtomicBool::new(false));
             println!("{r:?} {:.0} MB/s", d.len() as f64 / 1e6 / t.elapsed().as_secs_f64());
+        }
+        (Some("feed"), 4..) => {
+            let l = std::net::TcpListener::bind(&a[3]).unwrap_or_else(|e| die(e));
+            feed::serve(Path::new(&a[2]), l, Arc::new(AtomicBool::new(false))).unwrap_or_else(|e| die(e));
+        }
+        (Some("tail"), 3..) => {
+            let mut pos = a.get(3).map_or(0, |p| if p == "end" { feed::END } else { p.parse().unwrap_or_else(|_| die(format!("bad position: {p}"))) });
+            let mut id = a.get(4).map(|x| u64::from_str_radix(x, 16).unwrap_or_else(|_| die(format!("bad store id: {x}"))));
+            let (mut o, mut told) = (std::io::stdout().lock(), None);
+            loop {
+                let e = (|| -> Result<(), feed::Error> {
+                    let mut c = feed::Client::open(&a[2], pos, id)?;
+                    (pos, id) = (c.start, Some(c.store));
+                    loop {
+                        match c.next()? {
+                            feed::Event::Lines(at, d) => { o.write_all(&d).and_then(|_| o.flush()).unwrap_or_else(|e| die(e)); pos = at + d.len() as u64 }
+                            feed::Event::Idle(_) => if told != Some(pos) { eprintln!("store={:016x} position={pos}", c.store); told = Some(pos) },
+                        }
+                    }
+                })().unwrap_err();
+                match e {
+                    feed::Error::Stop(s) => {
+                        eprintln!("stopped at {}: {}{}", s.at, s.msg, if s.next > 0 { format!(" (readable again from {})", s.next) } else { String::new() });
+                        std::process::exit(if s.code == feed::DAMAGED { 2 } else { 1 })
+                    }
+                    feed::Error::Lost(_) => std::thread::sleep(Duration::from_millis(200)),
+                }
+            }
         }
         (Some("verify"), 4..) => {
             let raw = std::fs::read(&a[2]).unwrap_or_else(|e| die(e));
@@ -91,6 +119,8 @@ fn main() {
   serve  <store> <addr> [part_mb] [cell_mb] [max_age_s] [merge_fan]
                                                          receive batches with durable acknowledgements
   send   <addr> <client_id> <log> [batch_kb] [window]
+  feed   <store> <addr>                                  offer all durable lines, in order, to other programs
+  tail   <addr> [position|end] [store_id]                print a feed from a position on and keep following it
   merge  <store> [fan]                                   join adjacent parts until none are left to join
   find   <store> <text>.. | count <store> <key> <value> | hunt <store>
   verify <log> <store> | dump <store> | info <store> | scrub <store> [replica]"),

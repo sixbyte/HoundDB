@@ -128,9 +128,9 @@ pub fn serve(dir: &Path, l: TcpListener, cfg: Cfg, stop: Arc<AtomicBool>) -> Res
     Ok(())
 }
 
-fn frame(client: u64, seq: u64, d: &[u8]) -> Vec<u8> {
+pub fn frame(magic: u32, client: u64, seq: u64, d: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(32 + d.len());
-    b.extend(MAGIC.to_le_bytes()); b.extend((d.len() as u32).to_le_bytes()); b.extend(client.to_le_bytes()); b.extend(seq.to_le_bytes());
+    b.extend(magic.to_le_bytes()); b.extend((d.len() as u32).to_le_bytes()); b.extend(client.to_le_bytes()); b.extend(seq.to_le_bytes());
     b.extend(xxh3_64_with_seed(d, client ^ seq).to_le_bytes()); b.extend(d);
     b
 }
@@ -145,12 +145,12 @@ pub fn send(addr: &str, client: u64, batches: &[&[u8]], window: u64, give_up: &A
             s.set_nodelay(true)?;
             s.set_read_timeout(Some(Duration::from_secs(10)))?;
             let mut r = [0u8; 9];
-            s.write_all(&frame(client, 0, &[]))?;
+            s.write_all(&frame(MAGIC, client, 0, &[]))?;
             s.read_exact(&mut r)?;
             acked = u64::from_le_bytes(r[1..].try_into().unwrap());
             let mut next = acked + 1;
             while acked < total {
-                while next <= total && next <= acked + window { s.write_all(&frame(client, next, batches[next as usize - 1]))?; next += 1; sent += 1 }
+                while next <= total && next <= acked + window { s.write_all(&frame(MAGIC, client, next, batches[next as usize - 1]))?; next += 1; sent += 1 }
                 s.read_exact(&mut r)?;
                 acked = u64::from_le_bytes(r[1..].try_into().unwrap());
                 if r[0] != 0 { return Err(std::io::Error::other("gap")) }
