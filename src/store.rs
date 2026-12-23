@@ -847,6 +847,38 @@ impl Store {
         cache.insert(c, v.clone());
         v
     }
+    /// The codes of some rows, without decoding the others.
+    fn codes_at(&self, g: &Group, c: usize, rows: &[u32], cache: &mut Codes) -> Vec<u32> {
+        if rows.len() * 8 > g.rows as usize || cache.contains_key(&c) || !rows.windows(2).all(|w| w[0] < w[1]) {
+            let k = self.codes(g, c, cache);
+            return rows.iter().map(|&r| k[r as usize]).collect();
+        }
+        let Col::Dict(_, how) = &g.cols[c] else { unreachable!() };
+        match how {
+            How::Codes(b) => pick32(&self.blk(*b), g.rows as usize, rows),
+            How::Dep { src, map, nexc, exc } => {
+                let s = self.codes_at(g, *src as usize, rows, cache);
+                let Col::Dict(a, _) = &g.cols[*src as usize] else { unreachable!() };
+                let mut v = pick32(&self.blk(*map), a.n as usize, &s);
+                let e = self.blk(*exc);
+                let (mut p, mut r, mut i) = (0, 0i64, 0);
+                // (place in the list of exceptions, place in `v`)
+                let mut hit = vec![];
+                for x in 0..*nexc {
+                    r += unzig(get_var(&e, &mut p));
+                    while i < rows.len() && (rows[i] as i64) < r { i += 1 }
+                    if i < rows.len() && rows[i] as i64 == r { hit.push((x, i)) }
+                }
+                let mut at = 0;
+                for (x, i) in hit {
+                    while at < x { get_var(&e, &mut p); at += 1 }
+                    v[i] = get_var(&e, &mut p) as u32;
+                    at += 1;
+                }
+                v
+            }
+        }
+    }
 
     /// Rebuild the given rows of a group (None = all) as complete lines.
     fn rebuild(&self, cl: &[Class], g: &Group, rows: Option<&[u32]>, cache: &mut Codes) -> Strs {
@@ -857,17 +889,20 @@ impl Store {
             (Col::Plain(r), Some(w)) => V::Rows(self.plain_rows(r, w)),
             (Col::Plain(r), None) => V::Rows(self.plain(r)),
             (k @ Col::TimeRel { .. }, _) => {
-                let t = self.time_rel(g, k);
+                let t = self.time_rel(g, k, rows.map_or(n, until));
                 let mut s = Strs::new();
                 let mut put = |i: usize| { put_int(t[i], &mut s.buf); s.end() };
                 match rows { Some(w) => w.iter().for_each(|&i| put(i as usize)), None => (0..n).for_each(&mut put) }
                 V::Rows(s)
             }
             (Col::Dict(d, _), _) => {
-                let (k, ids, cls) = (self.codes(g, c, cache), self.ids(d), &cl[d.class as usize]);
+                let cls = &cl[d.class as usize];
                 match rows {
-                    Some(w) => V::Rows(self.class_rows(cls, &w.iter().map(|&r| { let x = k[r as usize]; ids.as_ref().map_or(x, |i| i[x as usize]) }).collect::<Vec<_>>())),
-                    None => V::Coded(self.class_rows(cls, &ids.unwrap_or_else(|| (0..d.n).collect())), k),
+                    Some(w) => {
+                        let k = self.codes_at(g, c, w, cache);
+                        V::Rows(self.class_rows(cls, &match &d.ids { Ids::Same => k, Ids::Inline(v) => k.iter().map(|&x| v[x as usize]).collect(), Ids::Block(b) => pick32(&self.blk(*b), d.n as usize, &k) }))
+                    }
+                    None => V::Coded(self.class_rows(cls, &self.ids(d).unwrap_or_else(|| (0..d.n).collect())), self.codes(g, c, cache)),
                 }
             }
         }).collect();
@@ -1016,7 +1051,7 @@ impl Store {
                 Col::Const(v) => if holds(v, &nd.text) { return (0..g.rows).collect() },
                 Col::Plain(r) => if nd.possible(r.ty, r.param) { hit.extend(nd.search(r.ty, r.param, &self.blk(r.blk), r.n as usize, false)) },
                 Col::TimeRel { .. } => if let Some(x) = parse_int(&nd.text) {
-                    hit.extend(self.time_rel(g, k).into_iter().enumerate().filter(|&(_, t)| t == x as i64).map(|(i, _)| i as u32));
+                    hit.extend(self.time_rel(g, k, g.rows as usize).into_iter().enumerate().filter(|&(_, t)| t == x as i64).map(|(i, _)| i as u32));
                 },
                 Col::Dict(d, _) => {
                     let e = &entry[d.class as usize];
@@ -1033,10 +1068,9 @@ impl Store {
         hit.dedup();
         hit
     }
-    fn time_rel(&self, g: &Group, c: &Col) -> Vec<i64> {
+    fn time_rel(&self, g: &Group, c: &Col, n: usize) -> Vec<i64> {
         let Col::TimeRel { src, blk } = c else { unreachable!() };
         let Col::Plain(r) = &g.cols[*src as usize] else { unreachable!() };
-        let n = g.rows as usize;
         undelta(&self.blk(r.blk), n).iter().zip(undelta(&self.blk(*blk), n)).map(|(t, d)| t + d).collect()
     }
 
@@ -1115,7 +1149,7 @@ impl View<'_> {
         match &g.cols[c] {
             Col::Const(v) => Data::Const(v.clone()),
             Col::Dict(d, _) => Data::Class(d.class),
-            k @ Col::TimeRel { .. } => Data::Int(self.st.time_rel(g, k)),
+            k @ Col::TimeRel { .. } => Data::Int(self.st.time_rel(g, k, g.rows as usize)),
             Col::Plain(r) => self.plain(r),
         }
     }
