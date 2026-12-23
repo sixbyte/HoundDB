@@ -10,5 +10,5 @@ p.send_signal(signal.SIGKILL); p.wait()
 def q():
     print("  ", sh(B, "info", T).split(" next_wal")[0]); print("  ", sh("ls", "-l", *[f"{T}/{f}" for f in os.listdir(T) if f.startswith("MANIFEST") and f.endswith(".a")]).split()[4], "bytes of manifest")
     for t in toks: print("  ", sh(B, "find", T, t))
-    if "signin" in log: print("  ", sh(B, "count", T, "event", "New-InboxRule")); print("  ", sh(B, "hunt", T).replace("\n", "\n   "))
+    if "signin" in log: print("  ", sh(B, "count", T, "event", "New-InboxRule"))
 print("before"); q(); t = time.time(); print(sh(B, "merge", T)); print("after"); q(); print("  ", sh(B, "verify", log, T)); sh("rm", "-rf", T)

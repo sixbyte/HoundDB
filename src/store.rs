@@ -1,6 +1,6 @@
 //! Self-contained cells: residual blocks followed by the cell's own rules.
 //! Only a small directory stays in memory; rules are read when a cell is actually visited.
-use crate::{codec::*, disk::{self, corrupt, guard, F}, lexer::*, timeline as tl};
+use crate::{codec::*, disk::{self, corrupt, guard, F}, lexer::*};
 use rustc_hash::FxHashMap;
 use std::{cell::{Cell as C, RefCell}, collections::BTreeMap, fs::File, io::{Read, Write}, os::unix::fs::FileExt, path::Path, rc::Rc, time::Instant};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
@@ -15,7 +15,6 @@ const INLINE_CLASS: usize = 256;
 const MAX_CLASSES: usize = 256;
 /// Memory budgets: buffers are flushed as a new segment once they reach these sizes.
 const MAP_KEYS: usize = 2_000_000;
-const TIMELINE_EVENTS: usize = 1_000_000;
 const SUMMARY_CELLS: usize = 64;
 const SUMMARY_VALUES: usize = 1024;
 
@@ -324,48 +323,31 @@ fn add(s: &mut Summary, k: &[u8], v: Option<(&[u8], u64)>) {
     }
 }
 
-struct Files { map: F, tl: F, tldir: F, sum: F }
+struct Files { map: F, sum: F }
 /// `raw`: bytes of log in the cell, final newline included. 0 in parts written before this was recorded.
 #[derive(Clone, Copy)]
 struct CellPos { base: u64, rules: Blk, raw: u64 }
 
 /// What a finished part contributes to the manifest.
-pub struct Built { pub raw: u64, pub rows: u64, pub open_end: bool, pub files: Vec<(String, u64, [u8; 32])>, pub alerts: Vec<([u8; 16], i64)> }
+pub struct Built { pub raw: u64, pub rows: u64, pub open_end: bool, pub files: Vec<(String, u64, [u8; 32])> }
 
 /// Build one immutable part from a stream of lines. Everything is synced on return, but the part
 /// does not exist for readers until the manifest names it.
-pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, live: &mut tl::Live, verbose: bool) -> Built {
+pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, verbose: bool) -> Built {
     disk::mkdir(dir);
     let mk = |n: &str| F::create(&dir.join(n), true);
     let mut out = Out { f: mk("cells.bin"), pos: 0, base: 0 };
-    let mut fs = Files { map: mk("map.bin"), tl: mk("timeline.bin"), tldir: mk("timeline.dir"), sum: mk("summary.bin") };
-    let mut alerts = vec![];
+    let mut fs = Files { map: mk("map.bin"), sum: mk("summary.bin") };
     let t0 = Instant::now();
-    let (mut t_read, mut t_lex, mut t_enc, mut t_map, mut t_tl, mut t_stream) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut t_read, mut t_lex, mut t_enc, mut t_map) = (0.0, 0.0, 0.0, 0.0);
     let (mut cells, mut segs): (Vec<CellPos>, Vec<Seg>) = (vec![], vec![]);
     let (mut pend, mut npend, mut summary): (Vec<Vec<u64>>, usize, Summary) = Default::default();
-    let (mut sess, mut ids, mut evs): (FxHashMap<[u8; 16], u32>, Vec<[u8; 16]>, Vec<tl::Event>) = Default::default();
-    let (mut row, mut nraw, mut total, mut nev, mut ngroups, mut nrules) = (0u32, 0u64, 0u64, 0u64, 0, 0u64);
+    let (mut row, mut nraw, mut total, mut ngroups, mut nrules) = (0u32, 0u64, 0u64, 0, 0u64);
     let mut stats = [0u32; 5];
     let (mut buf, mut used, mut eof, mut open_end) = (vec![0u8; cell_bytes + 65536], 0usize, false, false);
     let (mut skel, mut tk) = (vec![], vec![]);
-    struct G { toks: Vec<(u32, u32)>, nc: usize, tl: Option<[usize; 5]>, rows: usize, shape: Option<Shape> }
+    struct G { toks: Vec<(u32, u32)>, nc: usize, rows: usize, shape: Option<Shape> }
     let mut summed = 0;
-    macro_rules! flush_events { () => {{
-            let t = Instant::now();
-            alerts.extend(tl::stream(&ids, &evs, live));
-            t_stream += t.elapsed().as_secs_f64();
-            nev += evs.len() as u64;
-            let t = Instant::now();
-            let (d, i) = tl::build(&ids, &evs);
-            let mut h = vec![];
-            put_var(&mut h, fs.tl.pos);
-            fs.tl.write_all(&d).unwrap();
-            put_var(&mut h, i.len() as u64);
-            fs.tldir.write_all(&h).unwrap(); fs.tldir.write_all(&i).unwrap();
-            evs.clear(); ids.clear(); sess.clear();
-            t_tl += t.elapsed().as_secs_f64();
-    }} }
     loop {
         // Read one cell's worth of whole lines; a longer line grows the buffer.
         let t = Instant::now();
@@ -414,9 +396,8 @@ pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, liv
                     g = match map.get(&skel) {
                         Some(&g) => g,
                         None if gs.len() < MAX_SKELETONS => {
-                            let tl = (|| Some([key_col(&skel, "session")?, key_col(&skel, "time")?, key_col(&skel, "asn")?, key_col(&skel, "event")?, key_col(&skel, "result")?]))();
                             let shape = (k == Lexed::Clean).then(|| Shape::new(&skel));
-                            gs.push(G { toks: vec![], nc: tk.len(), tl, rows: 0, shape });
+                            gs.push(G { toks: vec![], nc: tk.len(), rows: 0, shape });
                             map.insert(skel.clone(), gs.len() - 1);
                             gs.len() - 1
                         }
@@ -427,13 +408,6 @@ pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, liv
             if g != usize::MAX {
                 let gr = &mut gs[g];
                 gr.rows += 1;
-                if let Some(ix) = gr.tl {
-                    let f = |k: usize| { let (s, e) = tk[ix[k]]; &l[s as usize..e as usize] };
-                    if let (Some(k), Some(t), Some(asn)) = (parse_uuid(f(0)), parse_time(f(1)), parse_int(f(2))) {
-                        let s = *sess.entry(k).or_insert_with(|| { ids.push(k); ids.len() as u32 - 1 });
-                        evs.push(tl::Event { sess: s, t, asn: asn as u32, kind: tl::kind_of(f(3)), ok: f(4) == b"success", row });
-                    }
-                }
                 gr.toks.extend(tk.iter().map(|&(s, e)| (s + p, e + p)));
             }
             streak = if g != usize::MAX && g == last { streak + 1 } else { 0 };
@@ -511,18 +485,16 @@ pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, liv
         if npend >= MAP_KEYS && pend.len() % 8 == 0 { flush_map(&mut pend, &mut npend, cells.len(), &mut segs, &mut fs) }
         if cells.len() % SUMMARY_CELLS == 0 { flush_summary(&mut summary, cells.len(), &mut fs.sum); summed = cells.len() }
         t_map += t.elapsed().as_secs_f64();
-        if evs.len() >= TIMELINE_EVENTS { flush_events!() }
     }
     // The input can end exactly at a cell boundary, so the final flush must not depend on a last cell.
     let t = Instant::now();
     flush_map(&mut pend, &mut npend, cells.len(), &mut segs, &mut fs);
     if summed < cells.len() { flush_summary(&mut summary, cells.len(), &mut fs.sum) }
     t_map += t.elapsed().as_secs_f64();
-    if !evs.is_empty() { flush_events!() }
     let mut df = mk("dir.bin");
     df.write_all(&write_dir(open_end, seed, &cells, &segs)).unwrap();
     let t = Instant::now();
-    let files: Vec<_> = [("cells.bin", out.f), ("map.bin", fs.map), ("timeline.bin", fs.tl), ("timeline.dir", fs.tldir), ("summary.bin", fs.sum), ("dir.bin", df)]
+    let files: Vec<_> = [("cells.bin", out.f), ("map.bin", fs.map), ("summary.bin", fs.sum), ("dir.bin", df)]
         .into_iter().map(|(n, f)| { let (z, h) = f.finish(); (n.to_string(), z, h) }).collect();
     disk::sync_dir(dir);
     let t_sync = t.elapsed().as_secs_f64();
@@ -533,10 +505,9 @@ pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, liv
         files.iter().for_each(|(n, z, _)| print!(" {n}={z}"));
         println!(" (rules inside cells={nrules}) total={}", files.iter().map(|f| f.1).sum::<u64>());
         println!("columns: const={} time_rel={} plain={} dependent={} dict={}", stats[0], stats[1], stats[2], stats[3], stats[4]);
-        println!("time: read={t_read:.2}s lex={t_lex:.2}s encode={t_enc:.2}s map={t_map:.2}s timeline={t_tl:.2}s stream={t_stream:.2}s sync={t_sync:.2}s total={secs:.2}s => {:.0} MB/s on one core", total as f64 / 1e6 / secs);
-        if nev > 0 { println!("stream: events={nev} live_sessions={} alerts={} {:.1}M events/s", live.len(), alerts.len(), nev as f64 / t_stream / 1e6) }
+        println!("time: read={t_read:.2}s lex={t_lex:.2}s encode={t_enc:.2}s map={t_map:.2}s sync={t_sync:.2}s total={secs:.2}s => {:.0} MB/s on one core", total as f64 / 1e6 / secs);
     }
-    Built { raw: total, rows: row as u64, open_end, files, alerts }
+    Built { raw: total, rows: row as u64, open_end, files }
 }
 
 fn write_dir(open_end: bool, seed: u64, cells: &[CellPos], segs: &[Seg]) -> Vec<u8> {
@@ -604,7 +575,7 @@ fn flush_summary(s: &mut Summary, upto: usize, f: &mut F) {
 // ---------------------------------------------------------------- reading
 
 type Codes = FxHashMap<usize, Rc<Vec<u64>>>;
-pub struct Store { pub name: String, f: File, map: File, small: Vec<(&'static str, File)>, tl: File, cells: Vec<CellPos>, segs: Vec<Seg>, open_end: bool, seed: u64, pub bytes: C<u64>, pub reads: C<u64>, files: Vec<(String, u64, [u8; 32])>, base: C<u64>, cache: RefCell<FxHashMap<u64, Rc<Vec<u8>>>> }
+pub struct Store { pub name: String, f: File, map: File, small: Vec<(&'static str, File)>, cells: Vec<CellPos>, segs: Vec<Seg>, open_end: bool, seed: u64, pub bytes: C<u64>, pub reads: C<u64>, files: Vec<(String, u64, [u8; 32])>, base: C<u64>, cache: RefCell<FxHashMap<u64, Rc<Vec<u8>>>> }
 impl Store {
     /// Read a small metadata file in full and check it against the manifest.
     fn whole(&self, n: &str) -> Vec<u8> {
@@ -622,9 +593,9 @@ impl Store {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         let o = |n: &str| File::open(dir.join(n)).unwrap_or_else(|e| corrupt(format!("{name}/{n}: {e}")));
         // Open everything now: a merge may delete this part while we are still reading it.
-        let (f, map, tl) = (o("cells.bin"), o("map.bin"), o("timeline.bin"));
-        let small = ["dir.bin", "summary.bin", "timeline.dir"].map(|n| (n, o(n))).into();
-        let mut s = Store { name: name.clone(), f, map, small, tl, cells: vec![], segs: vec![], open_end: false, seed: 0, bytes: C::new(0), reads: C::new(0), files: files.to_vec(), base: C::new(0), cache: Default::default() };
+        let (f, map) = (o("cells.bin"), o("map.bin"));
+        let small = ["dir.bin", "summary.bin"].map(|n| (n, o(n))).into();
+        let mut s = Store { name: name.clone(), f, map, small, cells: vec![], segs: vec![], open_end: false, seed: 0, bytes: C::new(0), reads: C::new(0), files: files.to_vec(), base: C::new(0), cache: Default::default() };
         let b = s.whole("dir.bin");
         let p = &mut 1;
         let mut base = 0;
@@ -919,14 +890,6 @@ impl Store {
         n
     }
 
-    /// Timeline segments of this part, in time order, with their offsets in `timeline.bin`.
-    pub fn timeline(&self) -> Vec<(u64, tl::Dir)> {
-        let b = self.whole("timeline.dir");
-        let (mut p, mut v) = (0, vec![]);
-        while p < b.len() { v.push((get_var(&b, &mut p), tl::Dir::parse(get_bytes(&b, &mut p)))) }
-        v
-    }
-    pub fn read_timeline(&self, off: u64, n: usize) -> Vec<u8> { self.at(&self.tl, off, n) }
     pub fn ends_open(&self) -> bool { self.open_end }
 }
 
@@ -958,12 +921,6 @@ pub fn line_key_is(l: &[u8], key: &str, val: &[u8]) -> bool {
     let (mut s, mut t) = (vec![], vec![]);
     lex(l, &mut s, &mut t) != Lexed::Raw && key_col(&s, key).is_some_and(|k| &l[t[k].0 as usize..t[k].1 as usize] == val)
 }
-pub fn line_event(l: &[u8]) -> Option<([u8; 16], tl::Event)> {
-    let (mut s, mut t) = (vec![], vec![]);
-    if lex(l, &mut s, &mut t) == Lexed::Raw { return None }
-    let f = |k: &str| key_col(&s, k).map(|c| &l[t[c].0 as usize..t[c].1 as usize]);
-    Some((parse_uuid(f("session")?)?, tl::Event { sess: 0, t: parse_time(f("time")?)?, asn: parse_int(f("asn")?)? as u32, kind: tl::kind_of(f("event")?), ok: f("result")? == b"success", row: 0 }))
-}
 
 // ---------------------------------------------------------------- merging
 
@@ -986,13 +943,13 @@ impl Pager<'_> {
 }
 
 /// Join adjacent parts into one. Cells are copied as they are; filters are joined bit column by bit
-/// column; timelines and summaries are combined into larger segments. Memory use does not depend on
+/// column; summaries are combined into larger segments. Memory use does not depend on
 /// the size of the parts. Fails without side effects for the caller if a source is damaged.
 pub fn merge(src: &[Store], dir: &Path) -> Result<Built, String> {
     guard(|| {
         disk::mkdir(dir);
         let mk = |n: &str| F::create(&dir.join(n), true);
-        let (mut out, mut map, mut tlf, mut tld, mut sum) = (mk("cells.bin"), mk("map.bin"), mk("timeline.bin"), mk("timeline.dir"), mk("summary.bin"));
+        let (mut out, mut map, mut sum) = (mk("cells.bin"), mk("map.bin"), mk("summary.bin"));
         let (mut cells, mut first) = (vec![], vec![]);
         for s in src {
             assert!(!s.open_end || std::ptr::eq(s, &src[src.len() - 1]));
@@ -1044,32 +1001,6 @@ pub fn merge(src: &[Store], dir: &Path) -> Result<Built, String> {
             pg.flush(n);
             segs.push(seg);
         }
-        // Timelines: gather events up to the usual budget, then rebuild one segment.
-        let (mut ids, mut idx, mut evs): (Vec<[u8; 16]>, FxHashMap<[u8; 16], u32>, Vec<tl::Event>) = Default::default();
-        let mut flush = |ids: &mut Vec<[u8; 16]>, evs: &mut Vec<tl::Event>| {
-            if evs.is_empty() { return }
-            let (d, i) = tl::build(ids, evs);
-            let mut h = vec![];
-            put_var(&mut h, tlf.pos); put_bytes(&mut h, &i);
-            tlf.write_all(&d).unwrap();
-            tld.write_all(&h).unwrap();
-            ids.clear(); evs.clear();
-        };
-        for s in src {
-            for (off, d) in s.timeline() {
-                if evs.len() + d.events() > TIMELINE_EVENTS { flush(&mut ids, &mut evs); idx.clear() }
-                let mut v = d.read_all(|o, n| s.read_timeline(off + o, n));
-                // Back to arrival order; time breaks ties between segments that were built separately.
-                v.sort_by_key(|(_, e)| e.row);
-                let base = evs.last().map_or(0, |e| e.row + 1);
-                for (k, (id, mut e)) in v.into_iter().enumerate() {
-                    e.sess = *idx.entry(id).or_insert_with(|| { ids.push(id); ids.len() as u32 - 1 });
-                    e.row = base + k as u32;
-                    evs.push(e);
-                }
-            }
-        }
-        flush(&mut ids, &mut evs);
         // Summaries: up to 512 cells per record.
         let (mut acc, mut held): (Summary, u64) = Default::default();
         let mut done = 0u64;
@@ -1094,9 +1025,9 @@ pub fn merge(src: &[Store], dir: &Path) -> Result<Built, String> {
         flush_summary(&mut acc, (done + held) as usize, &mut sum);
         let mut df = mk("dir.bin");
         df.write_all(&write_dir(src[src.len() - 1].open_end, src[0].seed, &cells, &segs)).unwrap();
-        let files = [("cells.bin", out), ("map.bin", map), ("timeline.bin", tlf), ("timeline.dir", tld), ("summary.bin", sum), ("dir.bin", df)]
+        let files = [("cells.bin", out), ("map.bin", map), ("summary.bin", sum), ("dir.bin", df)]
             .into_iter().map(|(n, f)| { let (z, h) = f.finish(); (n.to_string(), z, h) }).collect();
         disk::sync_dir(dir);
-        Built { raw: 0, rows: 0, open_end: false, files, alerts: vec![] }
+        Built { raw: 0, rows: 0, open_end: false, files }
     })
 }

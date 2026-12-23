@@ -20,13 +20,9 @@ echo "== search"
 $R find db/signin 198.51.100.77 deadbeef-0000-4000-8000-00000000beef u00042@corp.example.co.jp 192.0.2.99
 $R find db/proxy cdn-update-check.badsite.test $BAD u00042 nothere.invalid
 $R count db/signin event New-InboxRule; $R count db/signin ip 198.51.100.77
-OUT=db/verdicts.tsv $R hunt db/signin
 echo "== grep cross-check"
 check() { a=$(grep -F "$2" data/$1.log | sort | md5sum); b=$(SHOW=1 $R find db/$1 "$2" | tail -n +2 | sort | md5sum); [ "$a" = "$b" ] && echo "match $1 $2" || { echo "DIFF $1 $2"; exit 1; }; }
 check signin 198.51.100.77; check signin deadbeef-0000-4000-8000-00000000beef; check signin u00042@corp.example.co.jp
 check proxy cdn-update-check.badsite.test; check proxy $BAD; check proxy u00042
-echo "== AiTM verdicts by label"
-T=$'\t'; join -t"$T" -a1 -e None -o 1.3,2.2 <(sort data/truth.tsv) <(sort db/verdicts.tsv) | sort | uniq -c
-echo "unlabelled sessions flagged: $(join -t"$T" -v2 <(sort data/truth.tsv) <(sort db/verdicts.tsv) | wc -l)"
 echo "== Parquet + zstd (DuckDB)"; python3 bench/parquet.py
 echo "== CPU and memory"; python3 bench/resources.py
