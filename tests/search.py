@@ -388,6 +388,10 @@ def spilled(i):
         if not base: base.append(search("onecell", q, *limit))
         return None if a["truncated"] == base[0]["truncated"] else f"truncated {a['truncated']}", differ(a, [[Fraction(v) if isinstance(v, (int, float)) else v for v in x] for x in base[0]["rows"]])
     return q, lambda a: next((x for x in want(a) if x), None), (*limit, "--temp", d, "--max-held", r.choice(["4000", "9000"]), "--threads", r.choice(["1", "4"]))
+for limit in (["--temp-max-gb", "0.0001"], ["--temp-keep-free-gb", "1e9"]):
+    p = subprocess.run([B, "search", f"{d}/sealed", "| stats count by _pos", "--max-held", "4000", "--temp", d, *limit], capture_output=True, text=True)
+    assert p.returncode == 1 and not p.stdout and "temporary" in p.stderr, (limit, p)
+assert not [f for f in os.listdir(d) if f.endswith(".tmp")]
 todo = [(folded if i % 10 == 9 else combined if i % 10 in (1, 6) else spilled if i % 10 == 4 else more_cases if i % 10 in (3, 7) else calc if i % 2 else case)(i) for i in range(rounds)]
 with ThreadPoolExecutor(4) as ex:
     bad = [e for e in ex.map(lambda c: one(c[0], STORES, c[1], c[2]), todo) if e]

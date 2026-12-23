@@ -1,24 +1,35 @@
 //! Groups that do not fit into memory. Every thread writes its groups to a temporary file, divided by a hash
 //! of the group. Afterwards each division is small enough to be merged in memory, one per thread at a time.
 use super::*;
-use std::{fs::File, os::unix::fs::{FileExt, OpenOptionsExt}, path::Path, sync::atomic::AtomicU32};
+use std::{fs::File, os::unix::fs::{FileExt, OpenOptionsExt}, sync::atomic::AtomicU32};
 
 pub const DIVISIONS: usize = 64;
-/// Never fill a disk to the last byte: others need it too.
-const KEEP_FREE: u64 = 512 << 20;
 /// Written at once, and thus also held in memory at once.
 const PIECE: usize = 1 << 20;
 
-pub struct Spill { f: File, dir: PathBuf, end: u64, /** offset and length of the pieces of every division */ at: Vec<Vec<(u64, usize)>> }
-impl Spill {
+/// Where the files of one search go, and how much space they may take together.
+pub struct Space { pub dir: PathBuf, keep_free: u64, max: u64, used: AtomicU64 }
+impl Space {
+    pub fn new(o: &Options) -> Space { Space { dir: o.temp.clone().unwrap_or_else(std::env::temp_dir), keep_free: o.temp_keep_free, max: o.temp_max, used: AtomicU64::new(0) } }
+    fn take(&self, n: u64) -> Result<(), String> {
+        let dir = self.dir.display();
+        if self.used.fetch_add(n, Relaxed).saturating_add(n) > self.max { return Err(format!("the search needs more than the {} MB of temporary files that it may use; narrow it down", self.max / 1_000_000)) }
+        if crate::disk::free(&self.dir).is_some_and(|f| f < self.keep_free.saturating_add(n)) { return Err(format!("the search needs more temporary space than there is in {dir}, where {} MB have to stay free; narrow it down, or choose another directory with --temp", self.keep_free / 1_000_000)) }
+        Ok(())
+    }
+}
+
+pub struct Spill<'a> { f: File, space: &'a Space, end: u64, /** offset and length of the pieces of every division */ at: Vec<Vec<(u64, usize)>> }
+impl Spill<'_> {
     /// The file loses its name right away, so nothing stays behind whatever happens.
-    pub fn new(dir: &Path) -> Result<Spill, String> {
+    pub fn new(space: &Space) -> Result<Spill<'_>, String> {
+        let dir = &space.dir;
         static NO: AtomicU32 = AtomicU32::new(0);
         let fail = |e: std::io::Error| format!("temporary file in {}: {e}", dir.display());
         loop {
             let p = dir.join(format!("hounddb-{}-{}.tmp", std::process::id(), NO.fetch_add(1, Relaxed)));
             match File::options().read(true).write(true).create_new(true).mode(0o600).open(&p) {
-                Ok(f) => { std::fs::remove_file(&p).map_err(fail)?; return Ok(Spill { f, dir: dir.into(), end: 0, at: vec![vec![]; DIVISIONS] }) }
+                Ok(f) => { std::fs::remove_file(&p).map_err(fail)?; return Ok(Spill { f, space, end: 0, at: vec![vec![]; DIVISIONS] }) }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(fail(e)),
             }
@@ -40,8 +51,8 @@ impl Spill {
     }
     fn piece(&mut self, d: usize, o: &mut Vec<u8>) -> Result<(), String> {
         if o.is_empty() { return Ok(()) }
-        if crate::disk::free(&self.dir).is_some_and(|f| f < KEEP_FREE + o.len() as u64) { return Err(format!("the search needs more temporary space than there is in {}; narrow it down, or choose another directory with --temp", self.dir.display())) }
-        self.f.write_all_at(o, self.end).map_err(|e| format!("temporary file in {}: {e}", self.dir.display()))?;
+        self.space.take(o.len() as u64)?;
+        self.f.write_all_at(o, self.end).map_err(|e| format!("temporary file in {}: {e}", self.space.dir.display()))?;
         self.at[d].push((self.end, o.len()));
         self.end += o.len() as u64;
         o.clear();
@@ -51,7 +62,7 @@ impl Spill {
     pub fn read(&self, d: usize, aggs: &[(Func, Option<usize>)], out: &mut Groups, held: &AtomicUsize, room: usize) -> Result<(), String> {
         for &(at, n) in &self.at[d] {
             let mut b = vec![0; n];
-            self.f.read_exact_at(&mut b, at).map_err(|e| format!("temporary file in {}: {e}", self.dir.display()))?;
+            self.f.read_exact_at(&mut b, at).map_err(|e| format!("temporary file in {}: {e}", self.space.dir.display()))?;
             let (p, mut new) = (&mut 0, 0);
             while *p < n {
                 let k = get_bytes(&b, p);

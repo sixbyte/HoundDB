@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::{cell::{OnceCell, RefCell}, cmp::Ordering, collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque}, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
 use xxhash_rust::xxh3::xxh3_128;
 mod spill;
-use spill::Spill;
+use spill::{Space, Spill};
 
 #[derive(Clone)]
 pub struct Options {
@@ -24,6 +24,10 @@ pub struct Options {
     pub max_held: usize,
     /// Directory for temporary files; None: that of the system.
     pub temp: Option<PathBuf>,
+    /// Bytes that must stay free where the temporary files are; a search that needs them ends with an error.
+    pub temp_keep_free: u64,
+    /// Bytes that the temporary files of one search may take.
+    pub temp_max: u64,
     pub timeout: Option<Duration>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub defs: Defs,
@@ -37,7 +41,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        Options { now, tz: 0, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), max_rows: 10_000, max_held: 5_000_000, temp: None, timeout: None, cancel: None, defs: Defs::default(), ignore_case: false, lookups: None, progress: None }
+        Options { now, tz: 0, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), max_rows: 10_000, max_held: 5_000_000, temp: None, temp_keep_free: 512 << 20, temp_max: u64::MAX, timeout: None, cancel: None, defs: Defs::default(), ignore_case: false, lookups: None, progress: None }
     }
 }
 /// Values taken from the log are texts; results of functions are numbers, and `List` comes from `values`, `list` and `split`.
@@ -1992,7 +1996,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inne
         let spills = matches!(&rest[0], Cmd::Stats { by, .. } if !by.is_empty());
         // Merging the divisions of files is no slower than one large table: do not wait until memory is used up.
         let (most, share) = (o.max_held / o.threads.max(1), o.max_held / 5 / o.threads.max(1));
-        let temp = o.temp.clone().unwrap_or_else(std::env::temp_dir);
+        let temp = Space::new(o);
         let (r, bad) = job.run(&all, usize::MAX, || (Groups::default(), 0, None::<Spill>), |w, (out, held, file), u| {
             let mut acc = Accs::default();
             let unit = &w.job.units[u];
