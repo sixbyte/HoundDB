@@ -1,12 +1,12 @@
-//! CSV files for `lookup`: loaded once per search, found by exact value or by network.
-use crate::{codec::put_bytes, eval::Net};
+//! Tables for `lookup`, `join` and `eventstats`: rows are found by exact value or, for `lookup`, by network.
+use crate::{codec::put_bytes, eval::Net, search::V};
 use rustc_hash::FxHashMap;
 use std::path::Path;
 
 type R<T> = Result<T, String>;
-/// The rows of a file with an index over some of its columns.
+/// The rows of a file or of a search with an index over some of its columns.
 #[derive(Debug)]
-pub struct Table { pub columns: Vec<String>, cells: Vec<Box<[u8]>>, at: FxHashMap<Vec<u8>, u32>, /** by length of the mask, longest first */ nets: Vec<(Net, FxHashMap<u128, u32>)>, fold: bool }
+pub struct Table { pub columns: Vec<String>, cells: Vec<V>, at: FxHashMap<Vec<u8>, u32>, /** by length of the mask, longest first */ nets: Vec<(Net, FxHashMap<u128, u32>)>, fold: bool }
 impl Table {
     /// `name` is the file in `dir`, with or without `.csv`. `keys`: the columns to search. If a value occurs
     /// more than once, its first row counts. `fold`: ignore the case of ASCII letters.
@@ -48,12 +48,18 @@ impl Table {
             else if cells.len() - from != columns.len() { return Err(format!("line {start} has {} values, but there are {} columns", cells.len() - from, columns.len())) }
         }
         if columns.is_empty() { return Err("the file is empty; the first line must name the columns".into()) }
+        let cells = cells.into_iter().map(|c| if c.is_empty() { V::Null } else { V::Str(c.into()) }).collect();
+        Table::new(columns, cells, keys, fold, true)
+    }
+    /// `cells`: row after row. `nets`: a value that is written as a network stands for the addresses in it.
+    pub fn new(columns: Vec<String>, cells: Vec<V>, keys: &[String], fold: bool, nets: bool) -> R<Table> {
         let mut t = Table { columns, cells, at: Default::default(), nets: vec![], fold };
         let k = keys.iter().map(|k| t.column(k)).collect::<R<Vec<_>>>()?;
-        for r in 0..t.cells.len() / t.columns.len() {
-            let v: Vec<&[u8]> = k.iter().map(|&c| t.cell(r as u32, c)).collect();
-            if v.iter().any(|v| v.is_empty()) { continue }
-            let net = if let [v] = v[..] { if v.contains(&b'/') { Net::parse(v) } else { None } } else { None };
+        for r in 0..t.cells.len() / t.columns.len().max(1) {
+            if k.iter().any(|&c| t.cell(r as u32, c).is_null()) { continue }
+            let v: Vec<Vec<u8>> = k.iter().map(|&c| t.cell(r as u32, c).text()).collect();
+            let v: Vec<&[u8]> = v.iter().map(|v| &v[..]).collect();
+            let net = if let (true, [v]) = (nets, &v[..]) { if v.contains(&b'/') { Net::parse(v) } else { None } } else { None };
             t.at.entry(t.key(&v)).or_insert(r as u32);
             if let Some(n) = net {
                 let i = t.nets.iter().position(|x| x.0.like(&n)).unwrap_or_else(|| { t.nets.push((n, Default::default())); t.nets.len() - 1 });
@@ -77,5 +83,5 @@ impl Table {
         let a = Net::parse(v[0]).filter(|_| !v[0].contains(&b'/'))?;
         self.nets.iter().find_map(|(n, m)| m.get(&n.cut(&a)?).copied())
     }
-    pub fn cell(&self, row: u32, c: usize) -> &[u8] { &self.cells[row as usize * self.columns.len() + c] }
+    pub fn cell(&self, row: u32, c: usize) -> &V { &self.cells[row as usize * self.columns.len() + c] }
 }

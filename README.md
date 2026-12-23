@@ -76,8 +76,8 @@ Times depend on the machine: a second run on a slower one gave 1.5 to 9 times fo
 
 | Log | Raw | HoundDB, rules + residual | HoundDB, all layers | Parquet, best at zstd-3 | Parquet, zstd-19 |
 |---|---|---|---|---|---|
-| Sign-in (JSON) | 551.2 | 25.7 | 32.0 | 32.0 | 31.2 |
-| Proxy (URL) | 527.0 | 60.3 | 66.8 | 69.6 | 64.5 |
+| Sign-in (JSON) | 551.2 | 25.6 | 31.9 | 32.0 | 31.2 |
+| Proxy (URL) | 527.0 | 59.4 | 65.8 | 69.6 | 64.5 |
 
 The proxy figure of 69.6 uses 122,880-row groups. The 40,960-row file used for the speed table is 73.8 MB.
 
@@ -85,8 +85,8 @@ Parquet splits a line into columns and does not promise to give back the origina
 
 | Log | HoundDB | Parquet + original log in zstd-3 |
 |---|---|---|
-| Sign-in | 32.0 | 32.0 + 49.7 = 81.7 |
-| Proxy | 66.8 | 69.6 + 104.0 = 173.6 |
+| Sign-in | 31.9 | 32.0 + 49.7 = 81.7 |
+| Proxy | 65.8 | 69.6 + 104.0 = 173.6 |
 
 Stronger compression of the original would narrow this gap. On the real Zeek log, Parquet with raw lines alone is smaller than HoundDB.
 
@@ -347,8 +347,8 @@ DuckDBの時間には、この専用ツールにはない汎用SQLの処理が�
 
 | ログ | 元データ | HoundDB（規則＋差分） | HoundDB（全層） | Parquet（zstd-3の最小） | Parquet（zstd-19） |
 |---|---|---|---|---|---|
-| サインイン（JSON） | 551.2 | 25.7 | 32.0 | 32.0 | 31.2 |
-| プロキシ（URL） | 527.0 | 60.3 | 66.8 | 69.6 | 64.5 |
+| サインイン（JSON） | 551.2 | 25.6 | 31.9 | 32.0 | 31.2 |
+| プロキシ（URL） | 527.0 | 59.4 | 65.8 | 69.6 | 64.5 |
 
 プロキシの69.6MBは行グループ122,880行の値です。速度の表で使った40,960行のファイルは73.8MBです。
 
@@ -356,8 +356,8 @@ Parquetは行を列に分けるため、元の行を1バイト単位で再現で
 
 | ログ | HoundDB | Parquet＋原本のzstd-3圧縮 |
 |---|---|---|
-| サインイン | 32.0 | 32.0 + 49.7 = 81.7 |
-| プロキシ | 66.8 | 69.6 + 104.0 = 173.6 |
+| サインイン | 31.9 | 32.0 + 49.7 = 81.7 |
+| プロキシ | 65.8 | 69.6 + 104.0 = 173.6 |
 
 原本をより強く圧縮すれば、この差は縮みます。実ログのZeekでは、行のままのParquetだけでHoundDBより小さくなります。
 

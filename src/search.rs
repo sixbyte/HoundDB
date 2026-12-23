@@ -5,9 +5,12 @@
 //! rebuilt only for rows that are shown. Cells are independent, so every thread takes the next one.
 use crate::{codec::*, db::Db, disk::guard, eval::{self, E}, fields::{self, Defs, Json, Piece, Spec}, lexer::*, spl::*, store::{Core, Data, Query, Store, View}, table};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::{cell::{OnceCell, RefCell}, cmp::Ordering, collections::{BTreeMap, BTreeSet, BinaryHeap}, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
+use std::{cell::{OnceCell, RefCell}, cmp::Ordering, collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque}, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
 use xxhash_rust::xxh3::xxh3_128;
+mod spill;
+use spill::Spill;
 
+#[derive(Clone)]
 pub struct Options {
     /// Milliseconds since 1970: what relative times refer to.
     pub now: i64,
@@ -16,8 +19,11 @@ pub struct Options {
     pub threads: usize,
     /// Rows in the answer; `Answer::truncated` says whether there were more.
     pub max_rows: usize,
-    /// Groups, distinct values and sorted rows kept in memory. More than that is an error, never a partial answer.
+    /// Groups, distinct values and sorted rows kept in memory. From a fifth of it, groups of `stats` go to temporary files.
+    /// Anything else beyond that is an error, never a partial answer.
     pub max_held: usize,
+    /// Directory for temporary files; None: that of the system.
+    pub temp: Option<PathBuf>,
     pub timeout: Option<Duration>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub defs: Defs,
@@ -31,7 +37,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        Options { now, tz: 0, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), max_rows: 10_000, max_held: 5_000_000, timeout: None, cancel: None, defs: Defs::default(), ignore_case: false, lookups: None, progress: None }
+        Options { now, tz: 0, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), max_rows: 10_000, max_held: 5_000_000, temp: None, timeout: None, cancel: None, defs: Defs::default(), ignore_case: false, lookups: None, progress: None }
     }
 }
 /// Values taken from the log are texts; results of functions are numbers, and `List` comes from `values`, `list` and `split`.
@@ -755,6 +761,14 @@ impl St {
             St::List(..) | St::Edge(..) => unreachable!("needs a place"),
         }
     }
+    /// Undo `add` for count, sum and avg.
+    fn take(&mut self, v: &V) {
+        match self {
+            St::Count(n) => *n -= !v.is_null() as u64,
+            St::Sum(t) | St::Avg(t) => if let Some(x) = v.num() { t.n -= 1; match x { Num::I(i) => t.int -= i as i128, Num::D(d) => t.nano -= d, Num::F(f) => t.f -= f } },
+            _ => unreachable!(),
+        }
+    }
     fn number(&mut self, x: Num, k: u64) {
         match self {
             St::Perc(_, m) => *m.entry(bits(x)).or_default() += k,
@@ -866,7 +880,7 @@ impl Acc {
         }).collect();
         Acc { keys, cards, rep, rows: vec![0; n], arrs }
     }
-    fn flush(mut self, aggs: &[(Func, Option<usize>)], keep_null: bool, out: &mut Groups, held: &AtomicUsize) {
+    fn flush(mut self, aggs: &[(Func, Option<usize>)], keep_null: bool, out: &mut Groups) -> usize {
         let mut key = vec![];
         let mut slot: FxHashMap<u32, Vec<u8>> = Default::default();
         let dc = self.arrs.iter().any(|a| matches!(a, Arr::Dc { .. }));
@@ -877,7 +891,7 @@ impl Acc {
             if self.rows[g] == 0 { continue }
             key.clear();
             let mut x = g;
-            for k in (0..self.keys.len()).rev() { match &self.rep { Some(r) => codes[k] = r[k][g] as usize, None => { codes[k] = x % self.cards[k]; x /= self.cards[k] } } }
+            if let (None, [_]) = (&self.rep, &self.keys[..]) { codes[0] = g } else { for k in (0..self.keys.len()).rev() { match &self.rep { Some(r) => codes[k] = r[k][g] as usize, None => { codes[k] = x % self.cards[k]; x /= self.cards[k] } } } }
             let mut null = false;
             for (k, &c) in self.keys.iter().zip(&codes) {
                 // The common case without a copy of the text.
@@ -915,9 +929,11 @@ impl Acc {
             }
             hashes.into_iter().for_each(|(g, h)| put(g, h));
         }
-        held.fetch_add(new, Relaxed);
+        new
     }
 }
+
+fn add(g: &mut Groups, o: Groups) { for (k, s) in o { match g.get_mut(&k) { Some(t) => t.iter_mut().zip(s).for_each(|(a, b)| a.merge(b)), None => { g.insert(k, s); } } } }
 
 /// The aggregation that runs inside the cells.
 struct AggPlan { keys: Vec<usize>, span: Option<(i64, i64)>, /** column of `_time`, if it is needed */ time: usize, aggs: Vec<(Func, Option<usize>)>, keep_null: bool }
@@ -1352,6 +1368,95 @@ impl Table {
         }
         Ok(())
     }
+    /// Rows of another answer behind these. Columns are matched by name.
+    fn append(&mut self, t: &(Vec<String>, Vec<Vec<V>>)) {
+        let at: Vec<usize> = t.0.iter().map(|n| self.place(n)).collect();
+        for r in &t.1 {
+            let mut v = vec![V::Null; self.names.len()];
+            at.iter().zip(r).for_each(|(&i, x)| v[i] = x.clone());
+            self.rows.push(Row { v, at: None });
+        }
+    }
+    /// `streamstats`. `late` says why to stop; the rows from there on are dropped.
+    fn stream(&mut self, pre: &[(String, E)], aggs: &[Agg], by: &[String], window: Window, current: bool, late: &dyn Fn() -> Option<&'static str>) -> Result<Option<&'static str>, String> {
+        // Values that the functions read: calculated ones, or columns.
+        let mut names = Names::default();
+        let pre: Vec<(&str, E)> = pre.iter().map(|(n, e)| (&n[..], e.bind(&mut |f| names.of(f)))).collect();
+        enum From { Row, Col(Option<usize>), Calc(usize) }
+        let from = aggs.iter().map(|a| Ok(match &a.field { None => From::Row, Some(f) => match pre.iter().position(|p| p.0 == f) { Some(i) => From::Calc(i), None => From::Col(self.find(f)?) } })).collect::<Result<Vec<_>, String>>()?;
+        let at = names.v.iter().map(|n| self.find(n)).collect::<Result<Vec<_>, _>>()?;
+        let keys = by.iter().map(|n| self.find(n)).collect::<Result<Vec<_>, _>>()?;
+        let time = if matches!(window, Window::Time(_)) || aggs.iter().any(|a| a.f.timed()) { self.find("_time")? } else { None };
+        struct Seen { group: usize, t: Option<i64>, no: u64, v: Vec<V> }
+        let feed = |st: &mut [St], x: &Seen| for (s, (v, a)) in st.iter_mut().zip(x.v.iter().zip(aggs)) {
+            match s {
+                St::List(..) | St::Edge(..) => { let t = if a.f.timed() { match x.t { Some(t) => t, None => continue } } else { 0 }; if !v.is_null() { s.place((t, x.no), || v.clone()) } }
+                s => s.add(v, 1),
+            }
+        };
+        let fresh = || aggs.iter().map(|a| St::new(a.f)).collect::<Vec<_>>();
+        // What leaves a window can be taken out of these again; the others are calculated anew from the window.
+        let mut slides = window != Window::All && aggs.iter().all(|a| matches!(a.f, Func::Count | Func::Sum | Func::Avg));
+        let (mut ids, mut state): (FxHashMap<Vec<u8>, usize>, Vec<Vec<St>>) = (Default::default(), vec![]);
+        // One window, or one for every group.
+        let mut windows: Vec<VecDeque<Seen>> = vec![VecDeque::new()];
+        let each = matches!(window, Window::Rows { each: true, .. });
+        let mut out: Vec<Vec<V>> = Vec::with_capacity(self.rows.len());
+        let (mut stopped, mut last, mut way, mut work) = (None, None, 0i8, 0usize);
+        for (no, r) in self.rows.iter().enumerate() {
+            if work >= 1 << 16 || no % 4096 == 0 { work = 0; stopped = late(); if stopped.is_some() { break } }
+            let t = time.and_then(|i| if let V::Time(t) = r.v[i] { Some(t) } else { None });
+            let mut k = vec![];
+            let mut null = false;
+            for i in &keys { match i.map(|i| &r.v[i]) { None | Some(V::Null) => null = true, Some(v) => put_bytes(&mut k, &v.text()) } }
+            // Rows without a group, or without a time where time counts, get no values.
+            if null || matches!(window, Window::Time(_)) && t.is_none() { out.push(vec![V::Null; aggs.len()]); continue }
+            let group = *ids.entry(k).or_insert_with(|| { state.push(fresh()); if each { windows.push(VecDeque::new()) } state.len() - 1 });
+            let v = from.iter().map(|f| match f { From::Row => V::Num(Num::I(1)), From::Col(i) => i.map_or(V::Null, |i| r.v[i].clone()), From::Calc(i) => pre[*i].1.val(&|f| at[f].map_or(V::Null, |i| r.v[i].clone())) }).collect();
+            let x = Seen { group, t, no: no as u64, v };
+            // Taking a float out of a sum does not give the exact sum of the rest.
+            slides &= !x.v.iter().any(|v| matches!(v.num(), Some(Num::F(_))));
+            let w = &mut windows[if each { group } else { 0 }];
+            let result = |w: &VecDeque<Seen>, state: &[Vec<St>], work: &mut usize| -> Vec<V> {
+                if window == Window::All || slides { return state[group].iter().map(|s| s.result()).collect() }
+                let mut st = fresh();
+                *work += w.len();
+                w.iter().filter(|x| x.group == group).for_each(|x| feed(&mut st, x));
+                st.iter().map(|s| s.result()).collect()
+            };
+            if window == Window::All {
+                if !current { out.push(result(w, &state, &mut work)) }
+                feed(&mut state[group], &x);
+                if current { out.push(result(w, &state, &mut work)) }
+                continue;
+            }
+            // Without the current row, the window holds that many rows before it.
+            let mut x = Some(x);
+            if current { let x = x.take().unwrap(); if slides { feed(&mut state[group], &x) } w.push_back(x) }
+            if let (Window::Time(_), Some(t)) = (window, t) {
+                // Either direction of time will do, but only one.
+                let d = last.map_or(0, |l: i64| (t > l) as i8 - (t < l) as i8);
+                if d as i32 * way as i32 == -1 { return Err("streamstats: time_window needs rows in the order of time; write `sort _time` in front".into()) }
+                if d != 0 { way = d }
+                last = Some(t);
+            }
+            loop {
+                let old = match window {
+                    Window::Rows { n, .. } => w.len() > n,
+                    Window::Time(s) => w.front().is_some_and(|x| x.t.unwrap().abs_diff(t.unwrap()) >= s as u64),
+                    Window::All => unreachable!(),
+                };
+                if !old { break }
+                let x = w.pop_front().unwrap();
+                if slides { state[x.group].iter_mut().zip(&x.v).for_each(|(s, v)| s.take(v)) }
+            }
+            out.push(result(w, &state, &mut work));
+            if let Some(x) = x { if slides { feed(&mut state[group], &x) } w.push_back(x) }
+        }
+        self.rows.truncate(out.len());
+        for (j, a) in aggs.iter().enumerate() { let i = self.place(&a.name); self.rows.iter_mut().zip(&mut out).for_each(|(r, v)| r.v[i] = std::mem::replace(&mut v[j], V::Null)) }
+        Ok(stopped)
+    }
     fn dedup(&mut self, n: usize, fields: &[String], empty: bool) -> Result<(), String> {
         let at = fields.iter().map(|f| self.find(f)).collect::<Result<Vec<_>, _>>()?;
         if at.iter().any(|i| i.is_none()) { if !empty { self.rows.clear() } return Ok(()) }
@@ -1431,9 +1536,15 @@ fn finish(c: &Cmd, g: Groups, span: Option<i64>, tz: i64, range: (Option<i64>, O
     let v: Vec<(Vec<V>, Vec<St>)> = g.into_iter().map(|(k, s)| { let p = &mut 0; ((0..nk).map(|_| V::from_key(&k, p)).collect(), s) }).collect();
     let all: Vec<(usize, bool)> = (0..nk).map(|i| (i, false)).collect();
     // Parse every key once, not in every comparison.
-    let mut keyed: Vec<(Vec<Option<Num>>, (Vec<V>, Vec<St>))> = v.into_iter().map(|x| (x.0.iter().map(|v| v.num()).collect(), x)).collect();
-    keyed.sort_by(|(na, a), (nb, b)| (0..nk).map(|i| a.0[i].cmp_as(na[i], &b.0[i], nb[i])).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
-    let mut v: Vec<(Vec<V>, Vec<St>)> = keyed.into_iter().map(|x| x.1).collect();
+    let mut keyed: Vec<(u64, Vec<Option<Num>>, (Vec<V>, Vec<St>))> = v.into_iter().map(|x| (0, x.0.iter().map(|v| v.num()).collect(), x)).collect();
+    // If all first keys are plain texts, the eight bytes after what they have in common decide most comparisons.
+    if nk > 0 && keyed.iter().all(|x| x.1[0].is_none() && matches!(x.2.0[0], V::Str(_))) {
+        let mut same = usize::MAX;
+        for i in 1..keyed.len() { if let (V::Str(a), V::Str(b)) = (&keyed[0].2.0[0], &keyed[i].2.0[0]) { same = same.min(a.iter().zip(b).take(same).take_while(|(a, b)| a == b).count()) } }
+        for x in &mut keyed { if let V::Str(s) = &x.2.0[0] { let mut h = [0; 8]; h.iter_mut().zip(s.iter().skip(same)).for_each(|(h, s)| *h = *s); x.0 = u64::from_be_bytes(h) } }
+    }
+    keyed.sort_by(|(ha, na, a), (hb, nb, b)| ha.cmp(hb).then_with(|| (0..nk).map(|i| a.0[i].cmp_as(na[i], &b.0[i], nb[i])).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)));
+    let mut v: Vec<(Vec<V>, Vec<St>)> = keyed.into_iter().map(|x| x.2).collect();
     let row = |v: Vec<V>| Row { v, at: None };
     Ok(match c {
         Cmd::Stats { aggs, by } => {
@@ -1522,7 +1633,14 @@ fn reads(c: &Cmd) -> Vec<String> {
         Cmd::Eval { set, .. } => { let mut new: Vec<&str> = vec![]; for (n, e) in set { e.fields(&mut |f, _| if !new.contains(&f) { v.push(f.into()) }); new.push(n) } }
         Cmd::Rename(l) => { let mut new: Vec<&str> = vec![]; for (a, b) in l { if !new.contains(&&a[..]) { v.push(a.clone()) } new.push(b) } }
         Cmd::Table(names) | Cmd::Dedup { fields: names, .. } => v.extend(names.iter().cloned()),
-        Cmd::Fill(_) | Cmd::Lookup { .. } | Cmd::Names => {}
+        Cmd::Fill(_) | Cmd::Names | Cmd::Rows(_) => {}
+        Cmd::Lookup { .. } | Cmd::Join { .. } | Cmd::Append(_) | Cmd::Eventstats { .. } => unreachable!("replaced before"),
+        Cmd::Streamstats { pre, aggs, by, window, .. } => {
+            pre.iter().for_each(|x| x.1.fields(&mut |f, _| v.push(f.into())));
+            v.extend(by.iter().cloned());
+            v.extend(aggs.iter().filter_map(|a| a.field.clone()).filter(|f| !pre.iter().any(|p| p.0 == *f)));
+            if matches!(window, Window::Time(_)) || aggs.iter().any(|a| a.f.timed()) { v.push("_time".into()) }
+        }
         Cmd::Summary { fields, .. } => v.extend(fields.iter().flatten().cloned()),
         Cmd::Fields { remove, names } => if !remove { v.extend(names.iter().cloned()) },
         Cmd::Stats { aggs, by } => { if aggs.iter().any(|a| a.f.timed()) { v.push("_time".into()) } v.extend(by.iter().cloned()); v.extend(aggs.iter().filter_map(|a| a.field.clone())) }
@@ -1536,27 +1654,74 @@ fn reads(c: &Cmd) -> Vec<String> {
 fn transforms(c: &Cmd) -> bool { matches!(c, Cmd::Stats { .. } | Cmd::Timechart { .. } | Cmd::Top { .. } | Cmd::Summary { .. } | Cmd::Names) }
 
 pub fn search(db: &Db, text: &str, o: &Options) -> Result<Answer, String> {
-    let mut p = parse(text, o.now, o.tz)?;
-    if o.ignore_case {
-        p.filter = p.filter.fold();
-        for c in &mut p.cmds { if let Cmd::Search(e) = c { *e = std::mem::replace(e, Expr::All).fold() } }
-    }
+    let mut seen = vec![];
+    let mut a = run(db, parse(text, o.now, o.tz)?, o, o.timeout.map(|t| Instant::now() + t), false, &mut seen)?;
+    // An answer is as complete as the answers it is made of.
+    for (damaged, stopped) in seen { damaged.into_iter().for_each(|d| if !a.damaged.contains(&d) { a.damaged.push(d) }); a.stopped = a.stopped.or(stopped) }
+    Ok(a)
+}
+type Seen = Vec<(Vec<String>, Option<&'static str>)>;
+/// Prepare a program step by step, running the searches that it depends on, and execute it.
+fn run(db: &Db, mut p: Program, o: &Options, deadline: Option<Instant>, inner: bool, seen: &mut Seen) -> Result<Answer, String> {
+    if o.ignore_case { p.filter = p.filter.fold() }
     let dir = o.lookups.clone().unwrap_or_else(|| db.dir.join("lookups"));
-    for c in &mut p.cmds { if let Cmd::Lookup { table, keys, out, new } = c { *c = joined(&dir, table, keys, out.as_deref(), *new, o.ignore_case)? } }
-    let deadline = o.timeout.map(|t| Instant::now() + t);
-    if let Some(i) = p.cmds.iter().position(|c| matches!(c, Cmd::Summary { fields: None, .. })).filter(|&i| !p.cmds[..i].iter().any(transforms)) {
-        // First find out which fields the lines have.
-        let n = p.cmds.iter().position(|c| !streams(c)).unwrap().min(i);
-        let a = execute(db, &Program { filter: p.filter.clone(), from: p.from, to: p.to, cmds: p.cmds[..n].iter().cloned().chain([Cmd::Names]).collect() }, o, deadline, true)?;
-        let mut s = Scope::default();
-        for c in &p.cmds[..i] { s.step(c)? }
-        let mut v: Vec<String> = a.rows.iter().map(|r| String::from_utf8_lossy(&r[0].text()).into_owned()).chain(s.new.iter().cloned()).filter(|f| !f.starts_with(['_', '\0']) && s.sees(f)).collect();
-        v.sort();
-        v.dedup();
-        let Cmd::Summary { fields, .. } = &mut p.cmds[i] else { unreachable!() };
-        *fields = Some(v);
+    // All rows of a search that is part of another one.
+    let all = Options { max_rows: o.max_held, progress: None, ..o.clone() };
+    let part = |a: Answer, seen: &mut Seen| -> Result<Answer, String> {
+        if a.truncated { return Err(format!("a search inside the search has more than {} rows; narrow it down or aggregate it", o.max_held)) }
+        seen.push((a.damaged.clone(), a.stopped));
+        Ok(a)
+    };
+    let mut done: Vec<Cmd> = vec![];
+    for c in p.cmds {
+        let sub = |mut s: Program, seen: &mut Seen| { if s.from.is_none() && s.to.is_none() { (s.from, s.to) = (p.from, p.to) } let a = run(db, s, &all, deadline, true, seen)?; part(a, seen) };
+        match c {
+            Cmd::Search(e) if o.ignore_case => done.push(Cmd::Search(e.fold())),
+            Cmd::Lookup { table, keys, out, new } => done.push(joined(&dir, &table, &keys, out.as_deref(), new, o.ignore_case)?),
+            Cmd::Append(s) => { let a = sub(*s, seen)?; done.push(Cmd::Rows(Arc::new((a.columns, a.rows)))) }
+            Cmd::Join { keys, left, sub: s } => {
+                let lines = !s.cmds.iter().any(|c| transforms(c) || matches!(c, Cmd::Fields { .. } | Cmd::Table(_)));
+                let a = sub(*s, seen)?;
+                if let (true, Some(k)) = (lines, keys.iter().find(|k| !a.columns.contains(k))) { return Err(format!("join: the search in brackets gives whole lines; name the fields that it should add, as in `| fields {k} ...`, or aggregate `by {k}`")) }
+                let t = Arc::new(table::Table::new(a.columns, a.rows.into_iter().flatten().collect(), &keys, o.ignore_case, false).map_err(|e| format!("join: in the search in brackets {e}"))?);
+                let find = E::Find(t.clone(), keys.iter().map(|k| E::Field(k.clone(), 0)).collect());
+                if !left { done.push(Cmd::Where(Expr::Calc(E::Call(eval::F::IsNotNull, vec![find.clone()], 0)))) }
+                done.push(added(&t, find, |c| !keys.contains(c) && !c.starts_with('_')));
+            }
+            Cmd::Eventstats { pre, aggs, by } => {
+                // First the groups, then a second pass that adds them to the rows.
+                let mut cmds = done.clone();
+                if !pre.is_empty() { cmds.push(Cmd::Eval { set: pre, lenient: false }) }
+                cmds.push(Cmd::Stats { aggs, by: by.clone() });
+                let a = part(execute(db, &Program { filter: p.filter.clone(), from: p.from, to: p.to, cmds }, &all, deadline, true)?, seen)?;
+                let t = Arc::new(table::Table::new(a.columns, a.rows.into_iter().flatten().collect(), &by, false, false)?);
+                let find = if by.is_empty() { E::Lit(V::Num(Num::I(0))) } else { E::Find(t.clone(), by.iter().map(|k| E::Field(k.clone(), 0)).collect()) };
+                done.push(added(&t, find, |c| !by.contains(c)));
+            }
+            Cmd::Summary { n, fields: None } if !done.iter().any(transforms) => {
+                // First find out which fields the lines have.
+                let k = done.iter().position(|c| !streams(c)).unwrap_or(done.len());
+                let a = part(execute(db, &Program { filter: p.filter.clone(), from: p.from, to: p.to, cmds: done[..k].iter().cloned().chain([Cmd::Names]).collect() }, &all, deadline, true)?, seen)?;
+                let mut s = Scope::default();
+                for c in &done { s.step(c)? }
+                let mut v: Vec<String> = a.rows.iter().map(|r| String::from_utf8_lossy(&r[0].text()).into_owned()).chain(s.new.iter().cloned()).filter(|f| !f.starts_with(['_', '\0']) && s.sees(f)).collect();
+                v.sort();
+                v.dedup();
+                done.push(Cmd::Summary { n, fields: Some(v) });
+            }
+            c => done.push(c),
+        }
     }
-    execute(db, &p, o, deadline, false)
+    execute(db, &Program { filter: p.filter, from: p.from, to: p.to, cmds: done }, o, deadline, inner)
+}
+/// Columns of the row that `find` gives. Without such a row, fields keep their values.
+fn added(t: &Arc<table::Table>, find: E, want: impl Fn(&String) -> bool) -> Cmd {
+    let field = |f: &str| E::Field(f.into(), 0);
+    let mut set = vec![("\0row".to_string(), find)];
+    for (i, c) in t.columns.iter().enumerate().filter(|x| want(x.1)) {
+        set.push((c.clone(), E::Call(eval::F::If, vec![E::Call(eval::F::IsNull, vec![field("\0row")], 0), field(c), E::Cell(t.clone(), i, field("\0row").into())], 0)));
+    }
+    Cmd::Eval { set, lenient: true }
 }
 /// `lookup` as calculations: the row first, then a value for every column.
 fn joined(dir: &std::path::Path, name: &str, keys: &[(String, String)], out: Option<&[(String, String)]>, new: bool, fold: bool) -> Result<Cmd, String> {
@@ -1592,6 +1757,9 @@ impl Scope {
         if let Some(f) = reads(c).iter().find(|f| !lenient && !self.sees(f)) { return Err(format!("`{f}` was removed by an earlier command")) }
         match c {
             Cmd::Eval { set, .. } => set.iter().for_each(|x| self.define(&x.0)),
+            Cmd::Streamstats { aggs, .. } => aggs.iter().for_each(|a| self.define(&a.name)),
+            // The lines may have fields of the same names: show those too.
+            Cmd::Rows(t) => if !self.exact { t.0.iter().filter(|c| !c.starts_with('_') && !self.gone.contains(c)).cloned().collect::<Vec<_>>().iter().for_each(|c| self.define(c)) },
             Cmd::Rename(l) => for (a, b) in l { if a != b { self.define(b); self.hide(a) } },
             Cmd::Fields { names, .. } | Cmd::Table(names) if names.iter().any(|n| n.contains('*')) => return Err("* in field names is only possible behind stats, timechart, top or rare".into()),
             Cmd::Fields { remove: true, names } => names.iter().for_each(|n| self.hide(n)),
@@ -1612,6 +1780,53 @@ impl Scope {
         v.retain(|x| self.sees(x));
         v
     }
+}
+/// What all commands behind the scan need to know.
+struct Cx<'a> { o: &'a Options, deadline: Option<Instant>, span: Option<i64>, range: (Option<i64>, Option<i64>) }
+/// One command on the table. `raw`: rows are still lines, whose columns are chosen when they are shown.
+fn step(table: &mut Table, c: &Cmd, raw: &mut bool, cx: &Cx) -> Result<Option<&'static str>, String> {
+    let Cx { o, deadline, span, range } = *cx;
+    match c {
+        Cmd::Where(e) | Cmd::Search(e) => {
+            if words(e) { return Err("search: behind this point only conditions on fields are possible, as in user=x".into()) }
+            table.keep(e)?
+        }
+        Cmd::Eval { set, lenient } => table.calc(set, *lenient)?,
+        Cmd::Rename(l) => table.rename(l)?,
+        Cmd::Rows(t) => {
+            if table.rows.len() + t.1.len() > o.max_held { return Err(format!("append: more than {} rows; narrow the searches down or aggregate first", o.max_held)) }
+            table.append(t)
+        }
+        Cmd::Streamstats { pre, aggs, by, window, current } => {
+            let late = || if o.cancel.as_ref().is_some_and(|c| c.load(Relaxed)) { Some("cancelled") } else if deadline.is_some_and(|d| Instant::now() >= d) { Some("timeout") } else { None };
+            if let Some(w) = table.stream(pre, aggs, by, *window, *current, &late)? { return Ok(Some(w)) }
+        }
+        Cmd::Dedup { n, fields, empty } => table.dedup(*n, fields, *empty)?,
+        Cmd::Fill(v) => for r in &mut table.rows { for x in &mut r.v { if x.is_null() { *x = v.clone() } } },
+        Cmd::Fields { .. } | Cmd::Table(_) if *raw => {}
+        Cmd::Head(n) => table.rows.truncate(*n),
+        Cmd::Sort { n, keys } => table.sort(keys, *n)?,
+        Cmd::Fields { .. } | Cmd::Table(_) => {
+            let (remove, names, exact) = match c { Cmd::Fields { remove, names } => (remove, names, false), Cmd::Table(names) => (&false, names, true), _ => unreachable!() };
+            let hit = |c: &str| names.iter().any(|p| { let mut g = vec![]; for (i, x) in p.split('*').enumerate() { if i > 0 { g.push(G::Any) } if !x.is_empty() { g.push(G::Lit(x.into())) } } Glob::new(g).matches(c.as_bytes()) });
+            let mut at: Vec<usize> = (0..table.names.len()).filter(|&i| if *remove { !hit(&table.names[i]) } else { hit(&table.names[i]) || !exact && table.names[i] == "_time" }).collect();
+            if !remove {
+                for n in names.iter().filter(|n| !n.contains('*')) { table.find(n)?; }
+                at.sort_by_key(|&i| names.iter().position(|n| *n == table.names[i]).map_or((exact || table.names[i] != "_time") as usize * names.len(), |p| p + 1));
+            }
+            table.pick(&at);
+        }
+        c => {
+            let all;
+            let c = if let Cmd::Summary { n, fields: None } = c { all = Cmd::Summary { n: *n, fields: Some(table.names.iter().filter(|f| !f.starts_with('_')).cloned().collect()) }; &all } else { c };
+            let mut n = Names::default();
+            let a = agg_plan(c, &mut n, o.tz, span).unwrap();
+            let g = table.group(&a, &n.v)?;
+            *table = finish(c, g, span, o.tz, range)?;
+            *raw = false;
+        }
+    }
+    Ok(None)
 }
 
 /// `inner`: this is a step of another search.
@@ -1663,7 +1878,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inne
     for c in &rest[..first_agg.map_or(rest.len(), |i| i + 1)] {
         reads(c).iter().for_each(|f| need(f, &scope, &later));
         scope.step(c)?;
-        match c { Cmd::Eval { set, .. } => later.extend(set.iter().map(|x| x.0.clone())), Cmd::Rename(l) => later.extend(l.iter().map(|x| x.1.clone())), _ => {} }
+        match c { Cmd::Eval { set, .. } => later.extend(set.iter().map(|x| x.0.clone())), Cmd::Rename(l) => later.extend(l.iter().map(|x| x.1.clone())), Cmd::Streamstats { aggs, .. } => later.extend(aggs.iter().map(|a| a.name.clone())), _ => {} }
     }
     if first_agg.is_none() {
         shown = scope.shown();
@@ -1749,7 +1964,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inne
         if let Some(Cmd::Dedup { n, fields, empty }) = rest.first() { dedup = Some(Dedup { n: *n, at: fields.iter().map(place).collect(), empty: *empty }); done = 1 } else {
         while let Some(Cmd::Head(n)) = rest.get(done) { limit = limit.min(*n); done += 1 }
         // One row more than may be shown tells whether there are more.
-        if done == rest.len() { limit = limit.min(o.max_rows.saturating_add(1)) }
+        if rest[done..].iter().all(|c| matches!(c, Cmd::Rows(_))) { limit = limit.min(o.max_rows.saturating_add(1)) }
         }
     }
     let plan = Plan { names: names.v, calc: names.calc, defs: o.defs.clone(), time_field, time_col, filter: filters, time, agg, sort, limit, dedup };
@@ -1770,9 +1985,15 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inne
         return Ok(ans);
     }
     if let (Some(f), false) = (&o.progress, inner) { job.progress = Some((f.clone(), AtomicUsize::new(0))) }
+    let cx = Cx { o, deadline, span, range };
     let mut table;
     if let Some(a) = &plan.agg {
-        let (mut r, bad) = job.run(&all, usize::MAX, Groups::default, |w, out, u| {
+        // Only with `by` can the groups be divided.
+        let spills = matches!(&rest[0], Cmd::Stats { by, .. } if !by.is_empty());
+        // Merging the divisions of files is no slower than one large table: do not wait until memory is used up.
+        let (most, share) = (o.max_held / o.threads.max(1), o.max_held / 5 / o.threads.max(1));
+        let temp = o.temp.clone().unwrap_or_else(std::env::temp_dir);
+        let (r, bad) = job.run(&all, usize::MAX, || (Groups::default(), 0, None::<Spill>), |w, (out, held, file), u| {
             let mut acc = Accs::default();
             let unit = &w.job.units[u];
             let job = w.job;
@@ -1789,18 +2010,35 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inne
                 f.aggregate(a, u, &s, unit.times.filter(|_| !own), &mut acc)
             });
             // Nothing of a damaged cell has been counted up to here.
-            acc.shared.into_iter().map(|x| x.1).chain(acc.own).for_each(|c| c.flush(&a.aggs, a.keep_null, out, &job.held));
+            acc.shared.into_iter().map(|x| x.1).chain(acc.own).for_each(|c| {
+                let new = c.flush(&a.aggs, a.keep_null, out);
+                if !spills { job.held.fetch_add(new, Relaxed); return }
+                *held += new;
+                if *held > share {
+                    if file.is_none() { match Spill::new(&temp) { Ok(f) => *file = Some(f), Err(e) => { if *held > most { job.abort(Err(e)) } return } } }
+                    *held = 0;
+                    if let Err(e) = file.as_mut().unwrap().put(std::mem::take(out)) { job.abort(Err(e)) }
+                }
+            });
             0
         });
         ans.damaged.extend(bad.into_iter().map(|b| b.1));
         job.check();
-        // The smaller tables are merged into the largest.
-        r.sort_by_key(|g| std::cmp::Reverse(g.len()));
-        let mut r = r.into_iter();
-        let mut g: Groups = r.next().unwrap_or_default();
-        for o in r { for (k, s) in o { match g.get_mut(&k) { Some(t) => t.iter_mut().zip(s).for_each(|(a, b)| a.merge(b)), None => { g.insert(k, s); } } } }
-        table = finish(&rest[0], g, span, o.tz, range)?;
-        done = 1;
+        if r.iter().any(|x| x.2.is_some()) {
+            if let Some(Err(e)) = &*job.why.lock().unwrap() { return Err(e.clone()) }
+            let mut files = vec![];
+            for (g, _, f) in r { let mut f = match f { Some(f) => f, None => Spill::new(&temp)? }; f.put(g)?; files.push(f) }
+            (table, done) = spill::merge(&files, a, rest, &cx, &job)?;
+        } else {
+            // The smaller tables are merged into the largest.
+            let mut r: Vec<Groups> = r.into_iter().map(|x| x.0).collect();
+            r.sort_by_key(|g| std::cmp::Reverse(g.len()));
+            let mut r = r.into_iter();
+            let mut g: Groups = r.next().unwrap_or_default();
+            r.for_each(|o| add(&mut g, o));
+            table = finish(&rest[0], g, span, o.tz, range)?;
+            done = 1;
+        }
     } else {
         let enough = if plan.sort.is_empty() && plan.dedup.is_none() { plan.limit } else { usize::MAX };
         // Sorted by time with a limit: read the cells with the best times first, and skip those that cannot have better ones.
@@ -1860,40 +2098,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inne
 
     // --- the remaining commands work on the table
     let mut raw = !pushed;
-    for c in &rest[done..] {
-        match c {
-            Cmd::Where(e) | Cmd::Search(e) => {
-                if words(e) { return Err("search: behind this point only conditions on fields are possible, as in user=x".into()) }
-                table.keep(e)?
-            }
-            Cmd::Eval { set, lenient } => table.calc(set, *lenient)?,
-            Cmd::Rename(l) => table.rename(l)?,
-            Cmd::Dedup { n, fields, empty } => table.dedup(*n, fields, *empty)?,
-            Cmd::Fill(v) => for r in &mut table.rows { for x in &mut r.v { if x.is_null() { *x = v.clone() } } },
-            Cmd::Fields { .. } | Cmd::Table(_) if raw => {}
-            Cmd::Head(n) => table.rows.truncate(*n),
-            Cmd::Sort { n, keys } => table.sort(keys, *n)?,
-            Cmd::Fields { .. } | Cmd::Table(_) => {
-                let (remove, names, exact) = match c { Cmd::Fields { remove, names } => (remove, names, false), Cmd::Table(names) => (&false, names, true), _ => unreachable!() };
-                let hit = |c: &str| names.iter().any(|p| { let mut g = vec![]; for (i, x) in p.split('*').enumerate() { if i > 0 { g.push(G::Any) } if !x.is_empty() { g.push(G::Lit(x.into())) } } Glob::new(g).matches(c.as_bytes()) });
-                let mut at: Vec<usize> = (0..table.names.len()).filter(|&i| if *remove { !hit(&table.names[i]) } else { hit(&table.names[i]) || !exact && table.names[i] == "_time" }).collect();
-                if !remove {
-                    for n in names.iter().filter(|n| !n.contains('*')) { table.find(n)?; }
-                    at.sort_by_key(|&i| names.iter().position(|n| *n == table.names[i]).map_or((exact || table.names[i] != "_time") as usize * names.len(), |p| p + 1));
-                }
-                table.pick(&at);
-            }
-            c => {
-                let all;
-                let c = if let Cmd::Summary { n, fields: None } = c { all = Cmd::Summary { n: *n, fields: Some(table.names.iter().filter(|f| !f.starts_with('_')).cloned().collect()) }; &all } else { c };
-                let mut n = Names::default();
-                let a = agg_plan(c, &mut n, o.tz, span).unwrap();
-                let g = table.group(&a, &n.v)?;
-                table = finish(c, g, span, o.tz, range)?;
-                raw = false;
-            }
-        }
-    }
+    for c in &rest[done..] { if let Some(w) = step(&mut table, c, &mut raw, &cx)? { ans.stopped = Some(w) } }
     ans.truncated = table.rows.len() > o.max_rows;
     table.rows.truncate(o.max_rows);
     if first_agg.is_none() { ans.damaged.extend(present(&job, &mut table, shown)) }
@@ -1915,7 +2120,7 @@ fn order(rows: &mut Vec<Row>, p: &Plan) {
 fn present(job: &Job, t: &mut Table, shown: Vec<String>) -> Vec<String> {
     let (pos, raw) = (shown.iter().any(|x| x == "_pos"), shown.iter().any(|x| x == "_raw"));
     let mut by: BTreeMap<usize, Vec<(usize, At)>> = BTreeMap::new();
-    if pos || raw { for (i, r) in t.rows.iter().enumerate() { let a = r.at.unwrap(); by.entry(a.unit as usize).or_default().push((i, a)) } }
+    if pos || raw { for (i, r) in t.rows.iter().enumerate() { if let Some(a) = r.at { by.entry(a.unit as usize).or_default().push((i, a)) } } }
     let units: Vec<usize> = by.keys().copied().collect();
     // The rows were found already: finish them even if the time is up.
     let quiet = Job { parts: job.parts.clone(), tails: job.tails.clone(), units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline: None, progress: None, o: job.o };
@@ -1954,7 +2159,7 @@ fn present(job: &Job, t: &mut Table, shown: Vec<String>) -> Vec<String> {
     let at: Vec<Option<usize>> = shown.iter().map(|n| t.names.iter().position(|x| x == n)).collect();
     for (r, (p, l)) in t.rows.iter_mut().zip(extra) {
         let old = std::mem::take(&mut r.v);
-        r.v = shown.iter().zip(&at).map(|(n, a)| match &n[..] { "_pos" => p.clone(), "_raw" => l.clone(), _ => old[a.unwrap()].clone() }).collect();
+        r.v = shown.iter().zip(&at).map(|(n, a)| match &n[..] { "_pos" if r.at.is_some() => p.clone(), "_raw" if r.at.is_some() => l.clone(), _ => a.map_or(V::Null, |a| old[a].clone()) }).collect();
     }
     t.names = shown;
     bad.into_iter().map(|b| b.1).collect()

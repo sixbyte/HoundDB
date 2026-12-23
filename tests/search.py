@@ -10,7 +10,7 @@ def num(s):  # as Num::parse
 
 # --- a log of many shapes. Each line: raw bytes, fields, time
 N = 24000; L = []
-users = [f"user{i}" for i in range(40)] + ["Alice", "null", "a b", 'q"t', "back\\slash", "日本", "x/y", "10"]
+users = [f"user{i}" for i in range(40)] + ["Alice", "null", "a b", 'q"t', "back\\slash", "日本", "x/y", "10", "1e1"]
 def event(i):
     t = T0 + i * 40_000 + r.randrange(20000); k = r.random(); u = r.choice(users); ip = f"10.0.{r.randrange(3)}.{r.randrange(256)}"; n = r.choice([r.randrange(2000), r.randrange(10**17), 0])
     if k < .55:
@@ -329,7 +329,66 @@ def more_cases(i):
             if not all(same(p, q) if isinstance(q, (str, type(None))) else same(p, Fraction(q)) for p, q in zip(x[1:8], w[1:])) or abs(x[2] - len(g)) > len(g) * .08 or not x[3] and len(g) < 5000: return f"{x[:8]}\n{w} {len(g)}"
             if x[3] and json.loads(x[8]) != [{"value": s, "count": c} for s, c in sorted(g.items(), key=lambda y: (-y[1], y[0].encode()))[:3]]: return f"{x[8]}"
     return f"{q} | fieldsummary maxvals=3", summary, opt
-todo = [(folded if i % 10 == 9 else more_cases if i % 10 in (3, 7) else calc if i % 2 else case)(i) for i in range(rounds)]
+# --- several results in one: eventstats, streamstats, join, append
+def total(fn, f, rows): v = agg(fn, f, rows) if fn in ("count", "dc", "sum", "avg", "min", "max") else more(fn, f, rows); return v if v is None or isinstance(v, (str, list)) else Fraction(v)
+def combined(i):
+    q, f = expr(2); rows = [(b, dict(e), t, p) for b, e, t, p in (x for x in L if f(x))]; k = r.random(); by = r.sample(["user", "status", "event", "net.zone", "ip"], r.choice([0, 1, 1, 2])); fns = ["count", "sum", "avg", "min", "max", "dc", "range", "median", "values", "last", "mode"]
+    names = " ".join(repr(b) for b in by); group = lambda x: None if any(x[1].get(b) is None for b in by) else tuple(x[1][b] for b in by)
+    if k < .3:
+        fn = [(r.choice(fns), r.choice(["n", "user", "status", "ip"])) for _ in range(2)]; m = {}
+        if r.random() < .3: n = r.choice([10, 2000]); q += f" | head {n}"; rows = rows[:n]
+        for x in rows: m.setdefault(group(x), []).append(x)
+        res = {g: [Fraction(len(v)), *(total(a, b, v) for a, b in fn)] for g, v in m.items() if g is not None}
+        q += f" | eventstats count {' '.join(f'{a}({b}) as x{j}' for j, (a, b) in enumerate(fn))}" + (f" by {names}" if by else ""); w = [[Fraction(x[3]), *res.get(group(x), [None] * 3)] for x in rows]
+        if r.random() < .5: q += " | where count > 20"; w = [x for x in w if x[1] is not None and x[1] > 20]
+        return f"{q} | table _pos count x0 x1", lambda a: differ(a, w), ()
+    if k < .7:
+        kind = r.random(); cur = r.random() < .6; each = r.random() < .5; n = r.choice([1, 2, 5, 40]); span = r.choice([60, 600, 3600]); o = "" if cur else " current=false"; rev = kind > .7 and r.random() < .5
+        fn = [(r.choice(fns[:7] if kind < .3 else fns), r.choice(["n", "user", "status", "ip", "f"])) for _ in range(2)]
+        few = 1000 if kind < .3 else 3000; q += f" | head {few}"; rows = rows[:few]
+        if kind > .7: q += f" | where isnotnull(_time) | sort 0 {'-' if rev else ''}_time"; rows = sorted((x for x in rows if x[2] is not None), key=lambda x: -x[2] if rev else x[2])
+        if .3 <= kind <= .7: o += f" window={n}" + (" global=f" if each else "")
+        elif kind > .7: o += f" time_window={span}s"
+        w = []; seen = []; groups = {}
+        for x in rows:
+            g = group(x)
+            if g is None: w.append([Fraction(x[3])] + [None] * 3); continue
+            h = groups.setdefault(g, []); c = [(g, x)] if cur else []
+            if kind < .3: v = h + [x] if cur else h
+            elif kind <= .7: v = ((h + [x] if cur else h)[-n:]) if each else [y for a, y in (seen + c)[-n:] if a == g]
+            else: v = [y for a, y in (seen + c) if a == g and abs(y[2] - x[2]) < span * 1000]
+            v = list(v); w.append([Fraction(x[3]), Fraction(len(v)), *(total(a, b, v) for a, b in fn)]); h.append(x); seen.append((g, x))
+            if kind > .7: seen = [y for y in seen if abs(y[1][2] - x[2]) < span * 1000]
+            elif kind > .3: seen = seen[-n:]
+        return f"{q} | streamstats{o} count {' '.join(f'{a}({b}) as x{j}' for j, (a, b) in enumerate(fn))}" + (f" by {names}" if by else "") + " | table _pos count x0 x1", lambda a: differ(a, w), ()
+    q2, f2 = expr(2); other = [x for x in L if f2(x)]
+    if k < .85:
+        by = by or ["user"]; names = " ".join(repr(b) for b in by); left = r.random() < .5; m = {}
+        for x in other:
+            if group(x) is not None: m.setdefault(group(x), []).append(x)
+        if r.random() < .5: sub = f"{q2} | stats count as n max(ip) as top by {names}"; g = {a: (Fraction(len(v)), total("max", "ip", v)) for a, v in m.items()}
+        else: sub = f"{q2} | rename ip as top | fields {names} n top"; g = {a: (v[0][1].get("n"), v[0][1].get("ip") if "ip" not in by else None) for a, v in m.items()}; by = [b for b in by]
+        if "ip" in by and "rename" in sub: sub = sub.replace("rename ip as top", "eval top=ip"); g = {a: (n, v[0][1].get("ip")) for (a, v), (n, _) in zip(m.items(), g.values())}
+        w = [[Fraction(x[3]), *(g[group(x)] if group(x) in g else (x[1].get("n"), None))] for x in rows if left or group(x) in g]
+        return f"{q} | join {'type=left ' if left else ''}{names} [search {sub}] | table _pos n top", lambda a: differ(a, w), ()
+    a, b = ({}, {})
+    for m, l in ((a, rows), (b, other)):
+        for x in l:
+            if x[1].get("user") is not None: m[x[1]["user"]] = m.get(x[1]["user"], 0) + 1
+    w = [[u, Fraction(a[u]) if u in a else None, Fraction(b[u]) if u in b else None] for u in sorted(a.keys() | b.keys(), key=order)]
+    return f'{q} | stats count as a by user | append [search {q2} | eval z="|]" | stats count as b by user] | stats sum(a) as a sum(b) as b by user', lambda x: differ(x, w), ()
+# --- more groups than may be in memory: temporary files must not change the answer
+def spilled(i):
+    fns = ["count", "sum", "avg", "min", "max", "dc", "range", "median", "values", "list", "first", "last", "earliest", "latest", "mode", "var", "stdevp"]; q, _ = expr(1); by = r.choice(["n", "n user", "_pos", "url", "ip user", "ip"])
+    q += " | stats count " + " ".join(f"{r.choice(fns)}({r.choice(['n', 'f', 'user', 'status', 'ip'])}) as x{j}" for j in range(3)) + f" by {by}"
+    if r.random() < .4: q += r.choice([" | where count > 1", " | eval y = count . \"!\"", " | rename x0 as z | fields - x1", " | search x1=1* OR x2=*"])
+    q += r.choice([" | head 40", " | sort 30 -count", " | sort -x2, count | head 25", " | sort x2 | head 7", " | stats count dc(x2) sum(count) max(x2)", " | stats count sum(count) by count", " | top 5 count", ""])
+    limit = () if q.endswith("count") or "head" in q or "sort" in q else ("--limit", "50"); base = []
+    def want(a):
+        if not base: base.append(search("onecell", q, *limit))
+        return None if a["truncated"] == base[0]["truncated"] else f"truncated {a['truncated']}", differ(a, [[Fraction(v) if isinstance(v, (int, float)) else v for v in x] for x in base[0]["rows"]])
+    return q, lambda a: next((x for x in want(a) if x), None), (*limit, "--temp", d, "--max-held", r.choice(["4000", "9000"]), "--threads", r.choice(["1", "4"]))
+todo = [(folded if i % 10 == 9 else combined if i % 10 in (1, 6) else spilled if i % 10 == 4 else more_cases if i % 10 in (3, 7) else calc if i % 2 else case)(i) for i in range(rounds)]
 with ThreadPoolExecutor(4) as ex:
     bad = [e for e in ex.map(lambda c: one(c[0], STORES, c[1], c[2]), todo) if e]
 if bad: print(len(bad), "of", rounds, "differ"); print("\n\n".join(bad[:4])); sys.exit(1)

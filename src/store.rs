@@ -307,7 +307,7 @@ fn encode_group(raw: &[u8], ws: Vec<Work>, skel: Vec<u8>, rows: usize, out: &mut
             });
             let d = Dict { class: w.class, n: u as u32, ids, counts };
             let codes = planes32(&w.codes);
-            let zc = pack(&codes);
+            let zc = pack_planes(&codes, rows);
             let best = ord[oi + 1..].iter().filter(|&&a| ws[a].dict)
                 .filter_map(|&a| dep_cost(&ws[a].codes, ws[a].uniq.len(), &w.codes, rows / 10).map(|(m, e)| (e * 3 + ws[a].uniq.len(), a, m)))
                 .min_by_key(|x| x.0);
@@ -317,8 +317,9 @@ fn encode_group(raw: &[u8], ws: Vec<Work>, skel: Vec<u8>, rows: usize, out: &mut
                 let m = planes32(&map);
                 let mut e = delta(exc.iter().map(|x| x.0 as i64));
                 exc.iter().for_each(|x| put_var(&mut e, x.1 as u64));
-                let (zm, ze) = (pack(&m), pack(&e));
-                if zm.len() + ze.len() < zc.len() {
+                let (zm, ze) = (pack_planes(&m, map.len()), pack(&e));
+                // Reading such a column means reading the other one too: only for a large gain.
+                if (zm.len() + ze.len()) * 2 < zc.len() {
                     stats[3] += 1;
                     let map = out.put_packed(&zm, m.len());
                     how = Some(How::Dep { src: a as u16, map, nexc: exc.len() as u32, exc: out.put_packed(&ze, e.len()) });

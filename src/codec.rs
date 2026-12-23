@@ -42,13 +42,41 @@ pub fn unzig(v: u64) -> i64 {
 thread_local! {
     // Creating a zstd context per small block is expensive, so each thread keeps one.
     static ZC: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new(zstd::bulk::Compressor::new(LEVEL).unwrap());
+    /// Finds long repetitions only. What remains is coded byte by byte, which is several times faster to read.
+    static ZF: RefCell<zstd::bulk::Compressor<'static>> = RefCell::new({
+        use zstd::zstd_safe::{CParameter::{MinMatch, Strategy}, Strategy::ZSTD_fast};
+        let mut c = zstd::bulk::Compressor::new(1).unwrap();
+        c.set_parameter(Strategy(ZSTD_fast)).unwrap();
+        c.set_parameter(MinMatch(7)).unwrap();
+        c
+    });
     static ZD: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(zstd::bulk::Decompressor::new().unwrap());
 }
 
+/// Size of a block that is fast to read, in percent of the smallest one, up to which it is preferred.
+const FAST: usize = 102;
+
 /// Compress, falling back to stored bytes when zstd does not help.
 pub fn pack(raw: &[u8]) -> Vec<u8> {
-    let z = ZC.with(|c| c.borrow_mut().compress(raw).unwrap());
+    let mut z = ZC.with(|c| c.borrow_mut().compress(raw).unwrap());
+    if raw.len() >= 1024 && z.len() * 8 > raw.len() {
+        // Short repetitions in codes save next to nothing, but slow every later search down.
+        let f = ZF.with(|c| c.borrow_mut().compress(raw).unwrap());
+        if f.len() * 100 <= z.len() * FAST { z = f }
+    }
     if z.len() < raw.len() { z } else { raw.to_vec() }
+}
+/// The same for byte planes of `n` values. The planes are unlike each other, so each may get a code of its own:
+/// zstd reads several frames in a row as one.
+pub fn pack_planes(raw: &[u8], n: usize) -> Vec<u8> {
+    let z = pack(raw);
+    if n < 256 || raw.len() <= n { return z }
+    let o = raw.chunks(n).flat_map(|p| {
+        let z = ZC.with(|c| c.borrow_mut().compress(p).unwrap());
+        let f = ZF.with(|c| c.borrow_mut().compress(p).unwrap());
+        if f.len() * 100 <= z.len() * FAST { f } else { z }
+    }).collect::<Vec<u8>>();
+    if o.len() < raw.len() && o.len() * 100 <= z.len() * FAST { o } else { z }
 }
 pub fn unpack(b: Vec<u8>, raw: usize) -> Vec<u8> {
     if b.len() == raw { b } else { ZD.with(|d| d.borrow_mut().decompress(&b, raw)).expect("corrupt block") }
@@ -241,8 +269,9 @@ pub fn encode_plain(v: &[&[u8]]) -> Plain {
         if let Some(t) = v.iter().map(|x| parse_int(x)).collect::<Option<Vec<_>>>() {
             let d = delta(t.iter().map(|&x| x as i64));
             let (w, p) = planes(&t);
-            let (zd, zp) = (pack(&d), pack(&p));
-            return if zd.len() < zp.len() {
+            let (zd, zp) = (pack(&d), pack_planes(&p, t.len()));
+            // Planes are much faster to read.
+            return if zd.len() * 100 < zp.len() * 95 {
                 Plain { ty: Ty::IntDelta, param: 0, raw: d, packed: zd }
             } else {
                 Plain { ty: Ty::IntPlane, param: w as u16, raw: p, packed: zp }
