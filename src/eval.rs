@@ -252,7 +252,7 @@ impl E {
                 let k: Vec<Vec<u8>> = k.iter().map(|v| v.text()).collect();
                 t.find(&k.iter().map(|v| &v[..]).collect::<Vec<_>>()).map_or(V::Null, |r| V::Num(Num::I(r as i64)))
             }
-            E::Cell(t, c, r) => match r.val(g) { V::Num(Num::I(r)) => { let v = t.cell(r as u32, *c); if v.is_empty() { V::Null } else { V::Str(v.to_vec()) } } _ => V::Null },
+            E::Cell(t, c, r) => match r.val(g) { V::Num(Num::I(r)) => t.cell(r as u32, *c).clone(), _ => V::Null },
             E::Floor(e, Span::Time(s, o)) => match e.val(g) { V::Time(t) => V::Time((t - o).div_euclid(*s) * s + o), v => v.num().and_then(|x| x.nano()).map_or(V::Null, |x| V::Num(Num::exact((x - *o as i128 * (NANO / 1000)).div_euclid(*s as i128 * (NANO / 1000)) * (*s as i128 * (NANO / 1000)) + *o as i128 * (NANO / 1000)))) },
             E::Floor(e, Span::Num(s)) => match e.val(g).num() { None => V::Null, Some(x) => match x.nano() { Some(x) => V::Num(Num::exact(x.div_euclid(*s) * s)), None => { let s = *s as f64 / 1e9; num((x.f64() / s).floor() * s) } } },
             E::Call(f, a, tz) => call(*f, a, *tz, g),

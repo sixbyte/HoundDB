@@ -2,7 +2,7 @@
 
 [日本語](#日本語)
 
-A search language with the names and the meaning of Splunk's SPL, as far as it goes. Phases one and two of three are done.
+A search language with the names and the meaning of Splunk's SPL, as far as it goes. All commands of the three planned phases are available.
 
 ```sh
 H=./target/release/hounddb
@@ -11,6 +11,7 @@ $H search store 'status>=500 | timechart span=1h count by host' --fields fields.
 $H search store '"New-InboxRule" user=u0001* | head 20'
 $H search store 'user=ALICE@* | stats earliest(_time) latest(_time) values(ip) by user' --ignore-case
 $H search store '| where NOT cidrmatch("10.0.0.0/8", ip) | eval mb=round(bytes/1048576, 1) | stats sum(mb) p95(mb) by user'
+$H search store '| stats count by user | eventstats avg(count) as mean stdev(count) as sd | where count > mean + 3*sd'
 $H search store '| rex field=url "[?&]id=(?<id>\d+)" | dedup id | table _time user id'
 ```
 
@@ -56,6 +57,10 @@ A search is a filter followed by commands, joined with `|`. Without a command th
 | `bin field span=1h [as name]` | round down: `_time` with a unit, numbers without one. The result is the lower bound, not a range |
 | `dedup [n] fields [keepempty=true] [sortby -f]` | the first `n` rows of every combination |
 | `lookup t col as field [OUTPUT a as b, ...]` | columns from a [CSV file](#tables-from-files) |
+| `join [type=left] fields [search ...]` | add the columns of [another search](#several-searches-in-one) where `fields` are equal |
+| `append [search ...]` | the rows of another search behind these |
+| `eventstats <functions> [by fields]` | like `stats`, but every row stays and gets the result of its group |
+| `streamstats [options] <functions> [by fields]` | like `stats`, over the rows [up to this one](#running-totals) |
 | `rename a as b, ...` | |
 | `fillnull [value=0] fields` | without fields only behind an aggregation |
 | `fields a, b` / `fields - a` | keep or remove columns; `_time`, `_pos` and `_raw` stay |
@@ -67,7 +72,7 @@ A search is a filter followed by commands, joined with `|`. Without a command th
 | `head [n]` | default 10; stops reading early where possible |
 | `fieldsummary [maxvals=10] [fields]` | one row about every field: see [below](#which-fields-are-there) |
 
-**Functions of `stats` and `timechart`**
+**Functions of `stats`, `eventstats`, `streamstats` and `timechart`**
 
 | Function | Result |
 |---|---|
@@ -107,6 +112,36 @@ $H search store '| lookup ioc ip OUTPUT threat | where isnotnull(threat) | stats
 - If a single column is searched, a network in it such as `198.51.100.0/24` matches the addresses in it. An exact entry goes first, then the smallest network.
 - With `--ignore-case`, the case of ASCII letters does not matter.
 - The file is read into memory for every search. A line with the wrong number of values is an error.
+
+## Several searches in one
+
+```sh
+$H search store 'result!=success | stats count as failed by user | join user [search result=success | stats count as ok by user] | where failed > ok'
+$H search store '| stats count as a by user | append [search earliest=-7d | stats count as b by user] | stats sum(a) sum(b) by user'
+```
+
+- The search in brackets is a complete one, with a filter in front. It has the time range of the outer search unless it gives its own, and it sees exactly the same logs.
+- `join` leaves out rows without a match; `type=left` (or `outer`) keeps them. If several rows fit, the first one counts, as with `max=1` in SPL; other values of `max` are not available. Fields of the same name are replaced.
+- A search in `join` that gives whole lines has to name its fields: `| join user [search event=SignIn | fields user, app]`.
+- Unlike in SPL, nothing is cut off silently at 50,000 rows or 60 seconds. More than 5 million rows is an error, and the timeout applies to everything together.
+- `eventstats` reads the logs twice. Rows without a value in one of the `by` fields get no result.
+
+## Running totals
+
+```sh
+$H search store 'user=alice | sort _time | streamstats current=false last(country) as before | where country != before'
+$H search store '| timechart span=1h count | streamstats window=24 avg(count) as day'
+$H search store 'result!=success | sort _time | streamstats time_window=5m count by user | where count >= 10'
+```
+
+| Option | Meaning |
+|---|---|
+| `window=n` | only the last `n` rows, at most 10,000; 0 = all |
+| `time_window=5m` | only rows less than this far from the current one; the rows must be in the order of time, either way |
+| `current=false` | without the current row |
+| `global=false` | with `window` and `by`: the last `n` rows of every group. Otherwise the last `n` rows of all groups are taken, and those of the group count |
+
+Rows are in the order of arrival unless they are sorted. `values`, `list`, `mode` and percentiles need a window. These rows are all held in memory, at most 5 million.
 
 ## Expressions
 
@@ -168,7 +203,7 @@ time = time
 - `null` in JSON counts as missing. JSON arrays and members written with a blank before the colon are not extracted.
 - JSON lines with four or more tabs are treated as tab-separated text.
 - No automatic extraction of `key=value` text. `rex` takes only the first match.
-- `eventstats`, `streamstats`, `join` and `append` are planned but not available. They give an error.
+- `transaction` is not available: following the order of several logs is the task of HoundTrace.
 - There is no network interface for searches yet, and no user permissions.
 
 ## Speed
@@ -194,7 +229,7 @@ A search used at most 22 MB of memory in these tests; DuckDB used 71 to 131 MB, 
 
 ## 日本語
 
-SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ）。3段階のうちの2段階目までできています。コマンドの例とオプションは[上](#hounddb-search)と同じです。
+SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ）。計画した3段階のコマンドはすべて使えます。コマンドの例とオプションは[上](#hounddb-search)と同じです。
 
 検索は「絞り込み」と、`|` でつなぐコマンドで書きます。集計コマンドがなければ、該当行を到着順に返します。受信した直後のログも対象です。終了コード2は、破損や時間切れで結果が不完全であることを示します。
 
@@ -225,6 +260,10 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 | `bin 項目 span=1h [as 名前]` | 切り捨て。`_time` は単位を付け、数値は付けない。結果は範囲ではなく下限の値 |
 | `dedup [n] 項目 [keepempty=true] [sortby -f]` | 組み合わせごとに最初の `n` 行を残す |
 | `lookup t 列 as 項目 [OUTPUT a as b, ...]` | CSVファイルの列を加える |
+| `join [type=left] 項目 [search ...]` | 項目が等しい、別の検索の列を加える |
+| `append [search ...]` | 別の検索の行を後ろに足す |
+| `eventstats <関数> [by 項目]` | `stats` と同じ集計を、行を残したまま各行に付ける |
+| `streamstats [オプション] <関数> [by 項目]` | その行までの集計を各行に付ける |
 | `rename a as b, ...` | 改名 |
 | `fillnull [value=0] 項目` | 項目の省略は集計の後だけ |
 | `fields a, b` / `fields - a` | 列を残す・除く。`_time`、`_pos`、`_raw` は残る |
@@ -264,6 +303,25 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 - `--ignore-case` では英字の大文字と小文字を区別しません。
 - ファイルは検索のたびに読み込みます。値の数が列数と違う行があるとエラーになります。
 
+**複数の検索の組み合わせ**：書き方の例は[上](#several-searches-in-one)にあります。
+
+- 角括弧の中は、絞り込みから始まる1つの検索です。期間を書かなければ外側と同じ期間になり、対象のログも外側とまったく同じです。
+- `join` は、相手のない行を除きます。`type=left`（`outer`）なら残します。相手が複数あれば最初の行を使います（SPLの `max=1`）。同じ名前の項目は置き換わります。
+- `join` の中の検索が行をそのまま返す場合は、`| fields user, app` のように項目を指定します。
+- SPLと違い、5万行や60秒で黙って打ち切ることはありません。500万行を超えるとエラーになり、時間制限は全体に効きます。
+- `eventstats` はログを2回読みます。`by` の項目に値がない行には結果が付きません。
+
+**その行までの集計**（`streamstats`、[例](#running-totals)）：行の順は、並べ替えなければ到着順です。
+
+| オプション | 意味 |
+|---|---|
+| `window=n` | 直近の `n` 行だけ（最大1万、0は全部） |
+| `time_window=5m` | 時刻の差がこれより小さい行だけ。行は時刻順（昇順か降順）であること |
+| `current=false` | その行自身を含めない |
+| `global=false` | `window` と `by` を使うとき、グループごとに直近の `n` 行を見る。指定しなければ、全体の直近 `n` 行のうち同じグループの行を見る |
+
+`values`、`list`、`mode`、パーセンタイルには `window` か `time_window` が必要です。
+
 **式**：使える演算子と関数は[上の表](#expressions)のとおりです。文字列は二重引用符、`-` などを含む項目名は一重引用符で囲みます。
 
 - 値のない項目との計算は「値なし」です。比較は真でも偽でもないため、`where NOT a=1` では `a` のない行は出ません（先頭の絞り込みの `NOT a=1` では出ます）。
@@ -285,7 +343,7 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 - JSONの `null` は「値なし」として扱います。配列と、コロンの前に空白がある項目は取り出しません。
 - タブを4つ以上含むJSON行は、タブ区切りの文字列として扱います。
 - `key=value` 形式の自動抽出はまだありません。`rex` は最初の一致だけを使います。
-- `eventstats`、`streamstats`、`join`、`append` は計画中で、現時点ではエラーになります。
+- `transaction` はありません。複数のログの順序を追う処理は HoundTrace が担当します。
 - 検索用のネットワーク窓口と利用者ごとの権限は、まだありません。
 
 **速度**：[上の表](#speed)のとおりです。結果はDuckDBと一致します。値の種類が多い列をすべて読む集計（ユーザー別・ホスト別の通信量）では、DuckDBのほうが速くなります。検索時の最大メモリは、この試験では22MB以下でした。

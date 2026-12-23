@@ -190,6 +190,9 @@ impl Func {
 }
 #[derive(Clone, Debug)]
 pub struct Agg { pub f: Func, pub field: Option<String>, pub name: String }
+/// Rows that `streamstats` looks back on. `each`: a window of its own for every group.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Window { All, Rows { n: usize, each: bool }, /** ms */ Time(i64) }
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Where(Expr),
@@ -205,6 +208,14 @@ pub enum Cmd {
     /// Fields by the row of a table: columns to search and the fields with the values; columns to add and their names.
     /// `new`: only where the field has no value yet.
     Lookup { table: String, keys: Vec<(String, String)>, out: Option<Vec<(String, String)>>, new: bool },
+    /// `join`: columns of the first row of another search that has the same values. `left`: keep rows without a match.
+    Join { keys: Vec<String>, left: bool, sub: Box<Program> },
+    Append(Box<Program>),
+    /// The answer of the search behind `append`.
+    Rows(std::sync::Arc<(Vec<String>, Vec<Vec<V>>)>),
+    /// `eventstats`. `pre`: `eval(..)` in the arguments.
+    Eventstats { pre: Vec<(String, E)>, aggs: Vec<Agg>, by: Vec<String> },
+    Streamstats { pre: Vec<(String, E)>, aggs: Vec<Agg>, by: Vec<String>, window: Window, current: bool },
     /// One row about every field; None: all fields there are.
     Summary { n: u32, fields: Option<Vec<String>> },
     /// The names of all fields in the selected lines. Not part of the language.
@@ -259,20 +270,24 @@ type R<T> = Result<T, String>;
 #[derive(Clone, Debug, PartialEq)]
 enum K { Word(String), Str(String), Quoted(String), Op(Op), Open, Close, Comma, Sign(char) }
 
-/// Split at `|` outside quotes.
+/// Split at `|` outside quotes, and outside the brackets of a search inside `join` or `append`.
 fn stages(s: &str) -> R<Vec<&str>> {
-    let (mut v, mut from, mut q, mut esc) = (vec![], 0, None, false);
+    let (mut v, mut from, mut q, mut esc, mut depth) = (vec![], 0, None, false, 0usize);
+    let nests = |s: &str| ["join", "append"].iter().any(|c| s.trim_start().get(..c.len()).is_some_and(|w| w.eq_ignore_ascii_case(c)) && !s.trim_start()[c.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
     for (i, c) in s.char_indices() {
         if esc { esc = false; continue }
         match (q, c) {
             (_, '\\') => esc = true,
             (Some(x), c) if x == c => q = None,
             (None, '"') => q = Some(c),
-            (None, '|') => { v.push(&s[from..i]); from = i + 1 }
+            (None, '[') if depth > 0 || !v.is_empty() && nests(&s[from..i]) => depth += 1,
+            (None, ']') if depth > 0 => depth -= 1,
+            (None, '|') if depth == 0 => { v.push(&s[from..i]); from = i + 1 }
             _ => {}
         }
     }
     if q.is_some() { return Err("a quote is not closed".into()) }
+    if depth > 0 { return Err("a bracket `[` is not closed".into()) }
     v.push(&s[from..]);
     Ok(v)
 }
@@ -530,6 +545,8 @@ fn inner_evals(s: &str) -> R<(String, Vec<&str>)> {
     }
     Ok((o + &s[from..], v))
 }
+/// Names of new columns that would hide what a line consists of.
+fn own(a: &[Agg], name: &str) -> R<()> { a.iter().find(|a| a.name.starts_with('_')).map_or(Ok(()), |a| Err(format!("{name}: the name `{}` is not possible", a.name))) }
 fn span_of(v: &str, name: &str) -> R<Span> {
     let bad = || format!("{name}: `{v}` is not a span: use for example 5m, 1h or 1d");
     let d = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
@@ -539,7 +556,9 @@ fn span_of(v: &str, name: &str) -> R<Span> {
 }
 
 /// `now` in ms; `tz`: offset of the time zone for dates and day boundaries, in ms.
-pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
+pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> { nested(s, now, tz, 0) }
+fn nested(s: &str, now: i64, tz: i64, depth: usize) -> R<Program> {
+    if depth > 5 { return Err("searches inside searches are nested too deeply".into()) }
     let st = stages(s)?;
     let first = st[0].trim();
     let first = first.strip_prefix("search").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).unwrap_or(first);
@@ -565,12 +584,29 @@ pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
                 g.cmds.push(Cmd::Search(e));
                 continue;
             }
+            "join" | "append" => {
+                let (Some(a), true) = (rest.find('['), rest.trim_end().ends_with(']')) else { return Err(format!("{low}: a search in brackets is missing, as in {low} {}[search ...]", if low == "join" { "user " } else { "" })) };
+                let sub = Box::new(nested(&rest[a + 1..rest.trim_end().len() - 1], now, tz, depth + 1)?);
+                let mut q = p(lex(&rest[..a], false)?, name);
+                if low == "append" { q.end()?; g.cmds.push(Cmd::Append(sub)); continue }
+                let (mut left, mut keys) = (false, vec![]);
+                while q.peek().is_some() {
+                    if let Some(t) = q.option("type")? { left = match &t[..] { "inner" => false, "left" | "outer" => true, _ => return Err("join: type is inner, left or outer".into()) } }
+                    else if let Some(m) = q.option("max")? { if m != "1" { return Err("join: only max=1 is available: the first row that fits".into()) } }
+                    else { keys.push(q.field()?); q.eat(&K::Comma); }
+                }
+                if keys.is_empty() { return q.err("the fields that must be equal") }
+                g.cmds.push(Cmd::Join { keys, left, sub });
+                continue;
+            }
             _ => {}
         }
-        let (short, inner) = if matches!(&low[..], "stats" | "timechart") { inner_evals(rest)? } else { (rest.into(), vec![]) };
+        let adds = matches!(&low[..], "eventstats" | "streamstats");
+        let (short, inner) = if adds || matches!(&low[..], "stats" | "timechart") { inner_evals(rest)? } else { (rest.into(), vec![]) };
+        let mut pre = vec![];
         if !inner.is_empty() {
             let set = inner.iter().map(|t| Ok((t.to_string(), { let e = eval::expression(&t[4..], now, tz, name, false)?; if e.cond() { E::Call(F::If, vec![e, E::Lit(V::Num(Num::I(1))), E::Null], 0) } else { e } }))).collect::<R<Vec<_>>>()?;
-            g.cmds.push(Cmd::Eval { set, lenient: false });
+            if adds { pre = set } else { g.cmds.push(Cmd::Eval { set, lenient: false }) }
         }
         let named = |mut v: Vec<Agg>| { for a in &mut v { for (i, t) in inner.iter().enumerate() { let k = format!("\0{i}\0"); a.name = a.name.replace(&k, t); if a.field.as_ref() == Some(&k) { a.field = Some(t.to_string()) } } } v };
         let mut q = p(lex(&short, false)?, name);
@@ -672,6 +708,25 @@ pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
             }
             "fields" => { let remove = q.eat(&K::Sign('-')); if !remove { q.eat(&K::Sign('+')); } Cmd::Fields { remove, names: q.list()? } }
             "stats" => { let aggs = named(q.aggs()?); let by = if q.iword("by") { q.list()? } else { vec![] }; Cmd::Stats { aggs, by } }
+            "eventstats" => { let aggs = named(q.aggs()?); let by = if q.iword("by") { q.list()? } else { vec![] }; own(&aggs, name)?; Cmd::Eventstats { pre, aggs, by } }
+            "streamstats" => {
+                let (mut n, mut each, mut time, mut current) = (0, false, None, true);
+                let yes = |v: &str| match &v.to_ascii_lowercase()[..] { "true" | "t" | "1" => Ok(true), "false" | "f" | "0" => Ok(false), _ => Err(format!("streamstats: `{v}` is neither true nor false")) };
+                loop {
+                    if let Some(v) = q.option("window")? { n = v.parse().ok().filter(|&n| n <= 10_000).ok_or("streamstats: window needs a number up to 10000")? }
+                    else if let Some(v) = q.option("current")? { current = yes(&v)? }
+                    else if let Some(v) = q.option("global")? { each = !yes(&v)? }
+                    else if let Some(v) = q.option("time_window")? { time = Some(match span_of(&v, "streamstats")? { Span::Time(s, _) => s, _ => return Err(format!("streamstats: `{v}` needs a unit, as in time_window=5m")) }) }
+                    else { break }
+                    q.eat(&K::Comma);
+                }
+                let aggs = named(q.aggs()?);
+                let by = if q.iword("by") { q.list()? } else { vec![] };
+                own(&aggs, name)?;
+                let window = match (time, n) { (Some(_), 1..) => return Err("streamstats: use either window or time_window".into()), (Some(t), 0) => Window::Time(t), (None, 0) => Window::All, (None, n) => Window::Rows { n, each } };
+                if window == Window::All { if let Some(a) = aggs.iter().find(|a| matches!(a.f, Func::Values(_) | Func::List(_) | Func::Perc(_) | Func::Mode)) { return Err(format!("streamstats: {} needs window= or time_window=", a.name)) } }
+                Cmd::Streamstats { pre, aggs, by, window, current }
+            }
             "timechart" => {
                 let (mut span, mut limit) = (None, 10);
                 loop {
@@ -708,8 +763,7 @@ pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
                 Cmd::Sort { n: if n == 0 { usize::MAX } else { n }, keys }
             }
             "head" => { let n = if let Some(v) = q.option("limit")? { v.parse().map_err(|_| "head: limit needs a number")? } else if q.peek().is_none() { 10 } else { q.number()? }; Cmd::Head(n) }
-            "eventstats" | "streamstats" | "join" | "append" => return Err(format!("the command `{low}` is planned but not available yet")),
-            _ => return Err(format!("unknown command `{name}`; available: search, where, eval, rex, regex, bin, dedup, rename, fields, table, fillnull, lookup, fieldsummary, stats, timechart, top, rare, sort, head")),
+            _ => return Err(format!("unknown command `{name}`; available: search, where, eval, rex, regex, bin, dedup, rename, fields, table, fillnull, lookup, join, append, fieldsummary, stats, eventstats, streamstats, timechart, top, rare, sort, head")),
         };
         g.cmds.push(cmd);
         q.end()?;
