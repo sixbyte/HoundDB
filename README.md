@@ -235,7 +235,7 @@ The 551 MB sign-in log received as 324 small parts (64 KB cells, to imitate a la
 
 | Cell | Proxy total | Ingest memory | Rare IP | Rare domain |
 |---|---|---|---|---|
-| 16 MB | 251 MB | 85-102 MB | 3.6 ms | 8.8 ms |
+| 16 MB | 264 MB | 85-102 MB | 3.6 ms | 8.8 ms |
 | 32 MB | 247 MB | 137-139 MB | 7.0 ms | 13.4 ms |
 | 64 MB | 236 MB | 207-242 MB | 14.1 ms | 25.1 ms |
 | 128 MB | 224 MB | 360-441 MB | 27.6 ms | 41.3 ms |
@@ -469,7 +469,7 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 
 | セル | プロキシの合計 | 取り込みメモリ | 希少なIP | 希少なドメイン |
 |---|---|---|---|---|
-| 16 MB | 251 MB | 85-102 MB | 3.6 ms | 8.8 ms |
+| 16 MB | 264 MB | 85-102 MB | 3.6 ms | 8.8 ms |
 | 32 MB | 247 MB | 137-139 MB | 7.0 ms | 13.4 ms |
 | 64 MB | 236 MB | 207-242 MB | 14.1 ms | 25.1 ms |
 | 128 MB | 224 MB | 360-441 MB | 27.6 ms | 41.3 ms |
