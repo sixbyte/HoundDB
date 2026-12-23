@@ -43,7 +43,7 @@ feed = lambda: subprocess.Popen([B, "feed", db, f"127.0.0.1:{fp}"], stdout=log, 
 rcv = receiver()
 while not any(n.startswith("MANIFEST") and not n.endswith("tmp") for n in (os.listdir(db) if os.path.exists(db) else [])): time.sleep(.01)
 fd = feed()
-snd = [subprocess.Popen([B, "send", f"127.0.0.1:{rp}", str(i), f, "16", "1"], stdout=subprocess.PIPE) for i, f in ((1, f"{d}/a.log"), (2, f"{d}/p.log"))]
+snd = [subprocess.Popen([B, "send", f"127.0.0.1:{rp}", str(i), f, "2", "1"], stdout=subprocess.PIPE) for i, f in ((1, f"{d}/a.log"), (2, f"{d}/p.log"))]
 got, store, kills = bytearray(), b"", [0, 0, 0]
 def follow(until):
     """Read on from the last stored position. `until(kind)` ends the connection."""
@@ -55,22 +55,28 @@ def follow(until):
             if k == DATA: assert b.endswith(b"\n"); got.extend(b)
             if until(k): return
     except Lost: time.sleep(.01)
-nxt = time.time()
+def searchable():
+    """The newest sign-in line that was handed out must be found at once, sealed or not, whatever is being killed or merged."""
+    e = got.rfind(b'"}\n', 0); s = got.rfind(b"\n", 0, e) + 1
+    if e < 0 or got[s:s + 1] != b"{": return 0
+    v = bytes(got[got.rfind(b'"', s, e) + 1:e]).decode()
+    o = subprocess.run([B, "find", db, v], capture_output=True, text=True); assert f"{v}: rows=1 " in o.stdout, (v, o.stdout, o.stderr); return 1
+found, nxt = 0, time.time()
 while any(p.poll() is None for p in snd):
     if time.time() >= nxt:
         k = rnd.randrange(3); kills[k] += 1; nxt = time.time() + rnd.uniform(.005, .12)
         if k == 0: assert rcv.poll() is None; rcv.kill(); rcv.wait(); rcv = receiver()
         # Sometimes the feed stays away long enough for logs to be sealed and parts to be merged.
         if k == 1: assert fd.poll() is None; fd.kill(); fd.wait(); time.sleep(rnd.choice([0, 0, 1])); fd = feed()
-    n = rnd.randrange(1, 40); seen = [0]
+    n = rnd.randrange(1, 6); seen = [0]
     def some(k): seen[0] += 1; return seen[0] >= n or time.time() >= nxt
-    follow(some)
+    follow(some); found += searchable()
 rcv.kill(); rcv.wait(); rcv = receiver()
 def settle(size):
     t = time.time()
     while len(got) < size: assert time.time() - t < 30, (len(got), size); follow(lambda k: k == IDLE)
 want = dump(); settle(len(want))
-print(f"kills: receiver={kills[0]} feed={kills[1]} reader={kills[2]}, {len(got)} bytes, identical={got == want}"); assert got == want
+print(f"kills: receiver={kills[0]} feed={kills[1]} reader={kills[2]}, {len(got)} bytes, identical={got == want}, new lines searched={found}"); assert got == want
 print(subprocess.run([B, "info", db], capture_output=True, text=True).stdout.split(" clients")[0])
 # A reader that starts late, anywhere, sees the same stream.
 for _ in range(20):

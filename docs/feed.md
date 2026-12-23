@@ -16,6 +16,7 @@ hounddb tail 127.0.0.1:7001 [position|end] [id]  # simple reader: lines on stdou
 - Positions survive sealing, merging, restarts and `scrub`. HoundDB never deletes logs, so a position does not expire.
 - The **store id** (8 bytes) says which store a position belongs to. Always keep the two together.
 - Only **durable** data is sent: what a reader has seen is still there, at the same position, after a power loss.
+- What was handed out is **searchable**: a `find`, `count` or `hunt` that starts after a line arrived sees that line, also while logs are being sealed or parts merged.
 - Every line ends with `\n`. If an ingested file lacks the last one, the feed adds it.
 - Lines carry no metadata. The client id of the sender is not available.
 
@@ -80,7 +81,7 @@ An engine in Rust can use `hounddb::feed::Client`. `tests/feed.py` contains a co
 
 - **No authentication or encryption, and whoever can connect can read every log.** Keep it on localhost or behind a trusted proxy. It has its own address, so senders do not need access to it.
 - `feed` must run on the machine that holds the store; network file systems are not supported.
-- A line is handed out about 50 ms after its acknowledgement (at most 60 ms in the test, with single lines).
+- A line is handed out about 50 ms after its acknowledgement (up to about 60 ms in the test, with single lines).
 - If the receiver is killed within about 50 ms of an acknowledgement, those last lines are sent only after it has been started again.
 - Restoring an older copy of a store keeps its id. If it has already grown past the saved position with different data, the feed cannot tell. Reset the engine after such a restore.
 - Data written before this version can be read as well, but starting in the middle of a large old part first decodes everything in front of it in that part.
@@ -101,6 +102,7 @@ hounddb tail 127.0.0.1:7001 [位置|end] [ID]       # 簡易な読み手。行�
 - パート化、統合、再起動、`scrub` をしても位置は変わりません。HoundDBはログを消さないため、位置に期限はありません。
 - **ストアID**（8バイト）は、その位置がどのストアのものかを示します。必ず位置と一緒に保存してください。
 - **ディスクに確定したデータだけ**を渡します。一度渡した行は、停電の後も同じ位置に残っています。
+- 渡した行は、その時点で必ず**検索にも出ます**。行を受け取った後に始めた `find`、`count`、`hunt` には、パート化や統合の最中でもその行が含まれます。
 - すべての行は `\n` で終わります。取り込んだファイルの末尾に改行がなければ補います。
 - 行に付加情報はありません。送信元の番号は取得できません。
 
@@ -165,7 +167,7 @@ Rustで作る場合は `hounddb::feed::Client` を使えます。`tests/feed.py`
 
 - **認証と暗号化はなく、接続できる相手は全ログを読めます。** localhostか、信頼できるプロキシの内側で使ってください。受信口とは別のアドレスなので、ログの送信元に公開する必要はありません。
 - `feed` は、ストアのあるマシンで動かしてください。ネットワークファイルシステムには対応していません。
-- 行が渡るのは、受信確認の約50ミリ秒後です（1行ずつ送った試験で最大60ミリ秒）。
+- 行が渡るのは、受信確認の約50ミリ秒後です（1行ずつ送った試験で最大約60ミリ秒）。
 - 受信確認から約50ミリ秒以内に受信側が強制終了した場合、最後の数行は、受信側を再起動した後に渡ります。
 - 古い複製からストアを戻しても、IDは同じです。戻した後に別のデータが保存済みの位置を越えて溜まると、配信口には見分けられません。このような復元の後は、エンジンの状態を初期化してください。
 - この版より前のデータも読めます。ただし、大きな古いパートの途中から始めると、そのパートの先頭からそこまでを先に復元します。
