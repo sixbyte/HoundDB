@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod db;
 pub mod disk;
+pub mod eval;
 pub mod feed;
 pub mod fields;
 pub mod lexer;
@@ -8,4 +9,5 @@ pub mod search;
 pub mod server;
 pub mod spl;
 pub mod store;
+pub mod table;
 pub mod wal;

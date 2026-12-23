@@ -3,9 +3,9 @@
 //! Work is ordered so that as little as possible is read: whole cells are skipped by time range and by the map,
 //! conditions are tested once per dictionary entry, rows are grouped by dictionary code, and lines are
 //! rebuilt only for rows that are shown. Cells are independent, so every thread takes the next one.
-use crate::{codec::*, db::Db, disk::guard, fields::{self, Defs, Json, Piece, Spec}, lexer::*, spl::*, store::{Core, Data, Query, Store, View}};
+use crate::{codec::*, db::Db, disk::guard, eval::{self, E}, fields::{self, Defs, Json, Piece, Spec}, lexer::*, spl::*, store::{Core, Data, Query, Store, View}, table};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::{cell::{OnceCell, RefCell}, cmp::Ordering, collections::BTreeMap, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
+use std::{cell::{OnceCell, RefCell}, cmp::Ordering, collections::{BTreeMap, BTreeSet, BinaryHeap}, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
 use xxhash_rust::xxh3::xxh3_128;
 
 pub struct Options {
@@ -21,16 +21,22 @@ pub struct Options {
     pub timeout: Option<Duration>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub defs: Defs,
+    /// The search in front and `search` ignore the case of ASCII letters. `where` never does.
+    pub ignore_case: bool,
+    /// Directory with the CSV files for `lookup`; None: `lookups` in the store.
+    pub lookups: Option<PathBuf>,
+    /// Called from any thread while the store is read: cells done and cells in all.
+    pub progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
 }
 impl Default for Options {
     fn default() -> Self {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        Options { now, tz: 0, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), max_rows: 10_000, max_held: 5_000_000, timeout: None, cancel: None, defs: Defs::default() }
+        Options { now, tz: 0, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), max_rows: 10_000, max_held: 5_000_000, timeout: None, cancel: None, defs: Defs::default(), ignore_case: false, lookups: None, progress: None }
     }
 }
-/// Values taken from the log are texts; results of functions are numbers.
+/// Values taken from the log are texts; results of functions are numbers, and `List` comes from `values`, `list` and `split`.
 #[derive(Clone, Debug)]
-pub enum V { Null, Time(i64), Num(Num), Str(Vec<u8>) }
+pub enum V { Null, Time(i64), Num(Num), Str(Vec<u8>), List(Vec<Vec<u8>>) }
 #[derive(Default, Debug)]
 pub struct Answer {
     pub columns: Vec<String>,
@@ -53,10 +59,10 @@ impl Answer { pub fn complete(&self) -> bool { self.damaged.is_empty() && self.s
 
 impl V {
     pub fn text(&self) -> Vec<u8> {
-        match self { V::Null => vec![], V::Time(t) => { let mut o = vec![]; write_time(*t, &mut o); o } V::Num(n) => n.to_string().into_bytes(), V::Str(s) => s.clone() }
+        match self { V::Null => vec![], V::Time(t) => { let mut o = vec![]; write_time(*t, &mut o); o } V::Num(n) => n.to_string().into_bytes(), V::Str(s) => s.clone(), V::List(l) => l.join(&b'\n') }
     }
-    fn num(&self) -> Option<Num> { match self { V::Num(n) => Some(*n), V::Str(s) => Num::parse(s), V::Time(t) => Some(Num::exact(*t as i128 * (NANO / 1000))), V::Null => None } }
-    fn is_null(&self) -> bool { matches!(self, V::Null) }
+    pub fn num(&self) -> Option<Num> { match self { V::Num(n) => Some(*n), V::Str(s) => Num::parse(s), V::Time(t) => Some(Num::exact(*t as i128 * (NANO / 1000))), V::List(l) => if let [x] = &l[..] { Num::parse(x) } else { None }, V::Null => None } }
+    pub fn is_null(&self) -> bool { matches!(self, V::Null) }
     /// Numbers by value, then texts by their bytes, then missing values.
     pub fn cmp(&self, o: &V) -> Ordering {
         match (self, o) { (V::Num(a), V::Num(b)) => return a.cmp(*b), (V::Str(a), V::Str(b)) if a == b => return Ordering::Equal, _ => {} }
@@ -66,7 +72,7 @@ impl V {
     fn cmp_as(&self, a: Option<Num>, o: &V, b: Option<Num>) -> Ordering {
         let rank = |v: &V, n: &Option<Num>| if v.is_null() { 2 } else { n.is_none() as u8 };
         // "1" and "1.0" are equal as numbers: the text decides, so that the order is always the same.
-        rank(self, &a).cmp(&rank(o, &b)).then_with(|| if let (Some(a), Some(b)) = (a, b) { a.cmp(b) } else { Ordering::Equal }).then_with(|| if let (V::Str(a), V::Str(b)) = (self, o) { a.cmp(b) } else { Ordering::Equal })
+        rank(self, &a).cmp(&rank(o, &b)).then_with(|| if let (Some(a), Some(b)) = (a, b) { a.cmp(b) } else { Ordering::Equal }).then_with(|| match (self, o) { (V::Str(a), V::Str(b)) => a.cmp(b), (V::List(_), _) | (_, V::List(_)) => self.text().cmp(&o.text()), _ => Ordering::Equal })
     }
     fn key(&self, o: &mut Vec<u8>) {
         match self {
@@ -74,6 +80,7 @@ impl V {
             V::Time(t) => { o.push(1); o.extend_from_slice(&t.to_le_bytes()) }
             V::Num(n) => { o.push(2); put_bytes(o, n.to_string().as_bytes()) }
             V::Str(s) => { o.push(3); put_bytes(o, s) }
+            V::List(l) => { o.push(4); put_var(o, l.len() as u64); l.iter().for_each(|x| put_bytes(o, x)) }
         }
     }
     fn from_key(b: &[u8], p: &mut usize) -> V {
@@ -82,7 +89,8 @@ impl V {
             0 => V::Null,
             1 => { *p += 8; V::Time(i64::from_le_bytes(b[*p - 8..*p].try_into().unwrap())) }
             2 => V::Num(Num::parse(get_bytes(b, p)).unwrap_or(Num::I(0))),
-            _ => V::Str(get_bytes(b, p).to_vec()),
+            3 => V::Str(get_bytes(b, p).to_vec()),
+            _ => { let n = get_var(b, p); V::List((0..n).map(|_| get_bytes(b, p).to_vec()).collect()) }
         }
     }
 }
@@ -100,6 +108,7 @@ fn test_text(t: &Test, v: &[u8]) -> bool {
 }
 fn test_value(t: &Test, v: &V) -> bool {
     match (v, t) {
+        (V::List(l), t) => l.iter().any(|x| test_text(t, x)),
         (V::Str(s), t) => test_text(t, s),
         (V::Time(ms), Test::Num(op, n)) => op.holds(Num::I(*ms).cmp(*n)),
         (V::Num(x), Test::Num(op, n) | Test::Order(op, Some(n), _)) => op.holds(x.cmp(*n)),
@@ -115,11 +124,15 @@ fn compare(a: &V, op: Op, b: &V) -> u8 {
 // ---------------------------------------------------------------- conditions
 
 /// A condition with field names replaced by numbers. Results are 0 no, 1 yes, 2 unknown.
-enum X { Const(u8), And(Vec<X>), Or(Vec<X>), Not(Box<X>), Test(usize, Test, u8, usize), Fields(usize, Op, usize), Null(usize), Text(Query, usize), Word(Word, usize), Time(i64, i64) }
+enum X { Const(u8), And(Vec<X>), Or(Vec<X>), Not(Box<X>), Test(usize, Test, u8, usize), Fields(usize, Op, usize), Null(usize), Text(Query, usize), Fold(Word, Option<Word>, usize), Word(Word, usize), Time(i64, i64), Calc(E, usize) }
+/// Columns: fields of the log, or calculated from other columns.
 #[derive(Default)]
-struct Names { v: Vec<String>, tests: usize }
+struct Names { v: Vec<String>, calc: Vec<Option<E>>, /** names that a command has given a new meaning */ set: Vec<(String, usize)>, tests: usize }
 impl Names {
-    fn of(&mut self, n: &str) -> usize { self.v.iter().position(|x| x == n).unwrap_or_else(|| { self.v.push(n.into()); self.v.len() - 1 }) }
+    fn of(&mut self, n: &str) -> usize { if let Some(x) = self.set.iter().find(|x| x.0 == n) { return x.1 } self.source(n) }
+    fn source(&mut self, n: &str) -> usize { (0..self.v.len()).find(|&i| self.v[i] == n && self.calc[i].is_none()).unwrap_or_else(|| { self.v.push(n.into()); self.calc.push(None); self.v.len() - 1 }) }
+    fn add(&mut self, n: &str, e: E) -> usize { self.v.push(n.into()); self.calc.push(Some(e)); self.v.len() - 1 }
+    fn assign(&mut self, n: &str, id: usize) { self.set.retain(|x| x.0 != n); self.set.push((n.into(), id)) }
     fn compile(&mut self, e: &Expr) -> X {
         self.tests += 1;
         let id = self.tests;
@@ -134,6 +147,8 @@ impl Names {
             Expr::Null(f) => X::Null(self.of(f)),
             Expr::Text(t) => X::Text(Query::new(t), id),
             Expr::Word(w) => X::Word(w.clone(), id),
+            Expr::Fold(w, all) => X::Fold(w.clone(), all.clone(), id),
+            Expr::Calc(e) => X::Calc(e.bind(&mut |n| self.of(n)), id),
             Expr::Time(a, b) => X::Time(*a, *b),
         }
     }
@@ -149,7 +164,8 @@ impl X {
             X::Test(f, t, miss, _) => match get(*f) { V::Null => *miss, v => test_value(t, &v) as u8 },
             X::Fields(a, op, b) => compare(&get(*a), *op, &get(*b)),
             X::Null(f) => get(*f).is_null() as u8,
-            X::Text(..) | X::Word(..) | X::Time(..) => unreachable!("only in the first stage"),
+            X::Calc(e, _) => e.test(get),
+            X::Text(..) | X::Fold(..) | X::Word(..) | X::Time(..) => unreachable!("only on lines"),
         }
     }
 }
@@ -171,7 +187,7 @@ impl M {
 // ---------------------------------------------------------------- frames: rows with one skeleton
 
 /// The values of a shared dictionary as one kind of field reads them. Numbers become text only if someone asks.
-struct Dict { id: usize, n: usize, d: Data, text: OnceCell<Strs>, miss: Option<Vec<bool>>, ints: OnceCell<Option<(Vec<i64>, i64)>>, nums: OnceCell<Vec<Option<Num>>> }
+struct Dict { id: usize, n: usize, d: Data, /** calculated values */ typed: Option<Vec<V>>, text: OnceCell<Strs>, miss: Option<Vec<bool>>, ints: OnceCell<Option<(Vec<i64>, i64)>>, nums: OnceCell<Vec<Option<Num>>> }
 impl Dict {
     fn s(&self) -> &Strs {
         if let Data::Str(s) = &self.d { return s }
@@ -183,17 +199,17 @@ impl Dict {
     }
     fn missing(&self, i: usize) -> bool { self.miss.as_ref().is_some_and(|m| m[i]) }
     fn nums(&self) -> &[Option<Num>] {
-        self.nums.get_or_init(|| match &self.d { Data::Int(v) => v.iter().map(|&x| Some(Num::I(x))).collect(), Data::Str(s) => (0..self.n).map(|i| if self.missing(i) { None } else { Num::parse(s.get(i)) }).collect(), _ => vec![None; self.n] })
+        self.nums.get_or_init(|| if let Some(t) = &self.typed { t.iter().map(|v| v.num()).collect() } else { match &self.d { Data::Int(v) => v.iter().map(|&x| Some(Num::I(x))).collect(), Data::Str(s) => (0..self.n).map(|i| if self.missing(i) { None } else { Num::parse(s.get(i)) }).collect(), _ => vec![None; self.n] } })
     }
     /// The values and their largest magnitude, if all are integers.
     fn ints(&self) -> Option<(&[i64], i64)> {
         let i = self.ints.get_or_init(|| { let v = if let Data::Int(v) = &self.d { v.clone() } else { self.nums().iter().map(|n| if let Some(Num::I(i)) = n { Some(*i) } else { None }).collect::<Option<Vec<_>>>()? }; let m = largest(&v); Some((v, m)) });
         i.as_ref().map(|x| (&x.0[..], x.1))
     }
-    fn v(&self, i: usize) -> V { if self.missing(i) { V::Null } else { V::Str(self.s().get(i).to_vec()) } }
+    fn v(&self, i: usize) -> V { if let Some(t) = &self.typed { t[i].clone() } else if self.missing(i) { V::Null } else { V::Str(self.s().get(i).to_vec()) } }
 }
 fn largest(v: &[i64]) -> i64 { v.iter().fold(0, |a, x| a.max(x.saturating_abs())) }
-enum D { Missing, Const(Vec<u8>), Dict(usize, Rc<Dict>), Int(Vec<i64>), /** a time as the text of a field */ Time(Vec<i64>), /** `_time` */ Ms(Vec<i64>), /** `_pos` */ Pos(Vec<i64>), Str(Strs) }
+enum D { Missing, Const(Vec<u8>), Dict(usize, Rc<Dict>), Int(Vec<i64>), /** a time as the text of a field */ Time(Vec<i64>), /** `_time` */ Ms(Vec<i64>), /** `_pos` */ Pos(Vec<i64>), Str(Strs), /** calculated: for all rows, or by row */ Val(V), Vals(Vec<V>) }
 struct Col { d: D, null: Option<Vec<bool>> }
 impl From<D> for Col { fn from(d: D) -> Col { Col { d, null: None } } }
 
@@ -229,6 +245,9 @@ struct Cell<'a> {
     dicts: RefCell<Vec<((u16, usize), Rc<Dict>)>>,
     memo: RefCell<FxHashMap<(usize, usize), Rc<Vec<u8>>>>,
     hits: RefCell<FxHashMap<usize, Rc<Vec<Vec<u32>>>>>,
+    /// Calculated dictionaries by calculation and input.
+    calc: RefCell<FxHashMap<(usize, Vec<u8>), Rc<Dict>>>,
+    ids: std::cell::Cell<usize>,
     order: OnceCell<Vec<Vec<u32>>>,
     starts: OnceCell<Vec<u32>>,
 }
@@ -250,18 +269,19 @@ impl Cell<'_> {
             std::iter::once(0).chain(memchr::memchr_iter(b'\n', t).map(|i| i as u32 + 1)).collect()
         })
     }
+    fn id(&self) -> usize { self.ids.set(self.ids.get() + 1); self.ids.get() }
     /// Dictionary `k` as read by variant `kind`; `make` turns an entry into the field's value.
     fn dict(&self, k: u16, kind: usize, make: impl FnOnce(Data) -> (Data, Option<Vec<bool>>)) -> Rc<Dict> {
         if let Some(d) = self.dicts.borrow().iter().find(|d| d.0 == (k, kind)) { return d.1.clone() }
         let (d, miss) = make(self.view.as_ref().unwrap().class(k));
         let n = match &d { Data::Str(s) => s.len(), Data::Int(v) | Data::Time(v) => v.len(), _ => unreachable!() };
-        let d = Rc::new(Dict { id: self.dicts.borrow().len(), n, d, text: OnceCell::new(), miss, ints: OnceCell::new(), nums: OnceCell::new() });
+        let d = Rc::new(Dict { id: self.id(), n, d, typed: None, text: OnceCell::new(), miss, ints: OnceCell::new(), nums: OnceCell::new() });
         self.dicts.borrow_mut().push(((k, kind), d.clone()));
         d
     }
 }
 enum Src { Group(usize), Text(Lines) }
-struct Frame<'c, 'a> { c: &'c Cell<'a>, p: &'c Plan, n: usize, r: Rc<Resolved>, src: Src, cols: RefCell<Vec<Option<Rc<Col>>>> }
+struct Frame<'c, 'a> { c: &'c Cell<'a>, p: &'c Plan, n: usize, r: Rc<Resolved>, src: Src, cols: RefCell<Vec<Option<Rc<Col>>>>, /** rows that still matter; others may hold anything in new columns */ want: RefCell<Sel> }
 /// Read access to a column by row.
 enum Get<'c> { Col(&'c Col), Coded(&'c Dict, Rc<Vec<u32>>) }
 impl Get<'_> {
@@ -272,7 +292,7 @@ impl Get<'_> {
                 if c.null.as_ref().is_some_and(|n| n[r]) { return V::Null }
                 match &c.d {
                     D::Missing => V::Null, D::Const(v) => V::Str(v.clone()), D::Int(v) => V::Str(v[r].to_string().into_bytes()), D::Str(s) => V::Str(s.get(r).to_vec()),
-                    D::Time(v) => V::Str(V::Time(v[r]).text()), D::Ms(v) => V::Time(v[r]), D::Pos(v) => V::Num(Num::I(v[r])), D::Dict(..) => unreachable!(),
+                    D::Time(v) => V::Str(V::Time(v[r]).text()), D::Ms(v) => V::Time(v[r]), D::Pos(v) => V::Num(Num::I(v[r])), D::Val(v) => v.clone(), D::Vals(v) => v[r].clone(), D::Dict(..) => unreachable!(),
                 }
             }
         }
@@ -294,13 +314,65 @@ impl<'c> Frame<'c, '_> {
     fn col(&self, f: usize) -> Rc<Col> {
         if let Some(c) = &self.cols.borrow()[f] { return c.clone() }
         let c = Rc::new(match &self.p.names[f][..] {
+            n if self.p.calc[f].is_some() => self.calc(self.p.calc[f].as_ref().unwrap(), 2 * f, n),
             "_time" => self.time(),
-            "_raw" => D::Str(self.lines(None)).into(),
+            "_raw" => match &*self.want.borrow() {
+                None => D::Str(self.lines(None)),
+                Some(w) => {
+                    let (l, mut s, mut i) = (self.lines(Some(w)), Strs::new(), 0);
+                    for r in 0..self.n { if w.get(i) == Some(&(r as u32)) { s.buf.extend_from_slice(l.get(i)); i += 1 } s.end() }
+                    D::Str(s)
+                }
+            }.into(),
             "_pos" => match self.c.at { None => D::Missing.into(), Some(at) => { let s = self.c.starts(); D::Pos((0..self.n).map(|r| (at + s[self.line(r) as usize] as u64) as i64).collect()).into() } },
             _ => match &self.r.fields[f] { None => D::Missing.into(), Some(s) => self.spec(s, f) },
         });
         self.cols.borrow_mut()[f] = Some(c.clone());
         c
+    }
+    /// Values of an expression: once for each entry if only one dictionary is involved, otherwise for each row.
+    fn calc(&self, e: &E, id: usize, name: &str) -> Col {
+        let mut ids = vec![];
+        e.fields(&mut |_, i| if !ids.contains(&i) { ids.push(i) });
+        let cols: Vec<Rc<Col>> = ids.iter().map(|&i| self.col(i)).collect();
+        let at = |i: usize| ids.iter().position(|&x| x == i).unwrap();
+        let fix = |v: V| if name.starts_with('\0') { v } else { eval::assign(name, v) };
+        let time = name == "_time";
+        let ms = |v: Vec<V>| -> Col { let null = v.iter().any(|x| x.is_null()).then(|| v.iter().map(|x| x.is_null()).collect()); Col { d: D::Ms(v.into_iter().map(|x| if let V::Time(t) = x { t } else { 0 }).collect()), null } };
+        // Hole and size of the dictionary, if there is just one.
+        let (mut hole, mut one, mut sig) = (None, true, vec![]);
+        for c in &cols {
+            match &c.d {
+                D::Dict(h, d) => { one &= hole.is_none_or(|x: (usize, usize)| x.0 == *h); hole = Some((*h, d.n)); sig.push(1); put_var(&mut sig, d.id as u64) }
+                D::Missing | D::Const(_) | D::Val(_) => { sig.push(0); Get::Col(c).v(0).key(&mut sig) }
+                _ => one = false,
+            }
+        }
+        if one && hole.is_none() {
+            return match fix(e.val(&|i| Get::Col(&cols[at(i)]).v(0))) { V::Null => D::Missing, V::Time(t) if time => D::Ms(vec![t; self.n]), v => D::Val(v) }.into();
+        }
+        let want = self.want.borrow();
+        if let (true, Some((h, n))) = (one, hole) {
+            let have = self.c.calc.borrow().get(&(id, sig.clone())).cloned();
+            if have.is_some() || n <= 4 * want.as_ref().map_or(self.n, |w| w.len()) + 64 {
+                let d = have.unwrap_or_else(|| {
+                    let t: Vec<V> = (0..n).map(|k| fix(e.val(&|i| match &cols[at(i)].d { D::Dict(_, d) => d.v(k), _ => Get::Col(&cols[at(i)]).v(0) }))).collect();
+                    let mut s = Strs::new();
+                    t.iter().for_each(|v| { s.buf.extend(v.text()); s.end() });
+                    let miss = t.iter().any(|v| v.is_null()).then(|| t.iter().map(|v| v.is_null()).collect());
+                    let d = Rc::new(Dict { id: self.c.id(), n, d: Data::Str(s), typed: Some(t), text: OnceCell::new(), miss, ints: OnceCell::new(), nums: OnceCell::new() });
+                    self.c.calc.borrow_mut().insert((id, sig), d.clone());
+                    d
+                });
+                return if time { ms(self.codes(h).iter().map(|&k| d.v(k as usize)).collect()) } else { D::Dict(h, d).into() };
+            }
+        }
+        let get: Vec<Get> = cols.iter().map(|c| self.get(c)).collect();
+        let one = |r: usize| fix(e.val(&|i| get[at(i)].v(r)));
+        let v: Vec<V> = match &*want { None => (0..self.n).map(one).collect(), Some(w) => { let mut v = vec![V::Null; self.n]; w.iter().for_each(|&r| v[r as usize] = one(r as usize)); v } };
+        if time { return ms(v) }
+        let null = v.iter().any(|x| x.is_null()).then(|| v.iter().map(|x| x.is_null()).collect());
+        Col { d: D::Vals(v), null }
     }
     fn line(&self, r: usize) -> u32 {
         match &self.src { Src::Group(g) => self.c.order()[g + 1][r], Src::Text(l) => if self.c.view.is_some() { self.c.order()[0][l.nos[r] as usize] } else { l.nos[r] } }
@@ -395,6 +467,8 @@ impl<'c> Frame<'c, '_> {
         parsed(&*f, &c)
     }
 
+    fn holes(&self) -> usize { match &self.src { Src::Group(g) => memchr::memchr_iter(HOLE, self.view().skel(*g)).count(), Src::Text(l) => l.nc } }
+
     // --- conditions
     fn eval(&self, x: &X) -> M {
         match x {
@@ -402,6 +476,27 @@ impl<'c> Frame<'c, '_> {
             X::And(v) => { let mut m = M::All(1); for x in v { if matches!(m, M::All(0)) { break } m = m.zip(self.eval(x), and) } m }
             X::Or(v) => { let mut m = M::All(0); for x in v { if matches!(m, M::All(1)) { break } m = m.zip(self.eval(x), or) } m }
             X::Not(x) => match self.eval(x) { M::All(a) => M::All(not(a)), M::Rows(mut v) => { v.iter_mut().for_each(|x| *x = not(*x)); M::Rows(v) } },
+            X::Calc(e, id) => {
+                let bit = |v: &V| match v { V::Num(Num::I(x)) => *x as u8, _ => 2 };
+                // The name keeps the result as it is.
+                let c = self.calc(e, 2 * id + 1, "\0");
+                match &c.d {
+                    D::Missing => M::All(2),
+                    D::Val(v) => M::All(bit(v)),
+                    D::Dict(h, d) => { let b: Vec<u8> = d.typed.as_ref().unwrap().iter().map(bit).collect(); M::Rows(self.codes(*h).iter().map(|&k| b[k as usize]).collect()) }
+                    D::Vals(v) => M::Rows(v.iter().map(bit).collect()),
+                    _ => unreachable!(),
+                }
+            }
+            X::Fold(w, all, id) => {
+                let mut m = M::All(0);
+                for h in 0..self.holes() { if matches!(m, M::All(1)) { break } m = m.zip(self.each(&self.hole(h, Json::No), &|v| w.matches(v), 0, *id), or) }
+                let Some(all) = all else { return m };
+                let rows: Vec<u32> = match &m { M::All(1) => (0..self.n as u32).collect(), M::All(_) => return m, M::Rows(v) => (0..self.n as u32).filter(|&r| v[r as usize] == 1).collect() };
+                let (l, mut m) = (self.lines(Some(&rows)), vec![0; self.n]);
+                rows.iter().enumerate().for_each(|(i, &r)| m[r as usize] = all.matches(l.get(i)) as u8);
+                M::Rows(m)
+            }
             X::Test(f, t, miss, id) => {
                 if let Some(Spec::Pieces(p, _)) = &self.r.fields[*f] {
                     match (&p[..], t, &self.src) {
@@ -411,7 +506,7 @@ impl<'c> Frame<'c, '_> {
                             if !hit.is_empty() { let mut m = vec![0; self.n]; hit.iter().for_each(|&r| m[r as usize] = 1); return M::Rows(m) }
                         },
                         // A text without delimiters cannot reach across the fixed text between two values.
-                        ([_, _, ..], Test::Like(g), _) if g.contains().is_some_and(|l| !l.iter().any(|&c| is_delim(c))) && p.windows(2).all(|w| !matches!(w, [Piece::Hole(_), Piece::Hole(_)])) => {
+                        ([_, _, ..], Test::Like(g), _) if self.p.calc[*f].is_none() && g.contains().is_some_and(|l| !l.iter().any(|&c| is_delim(c))) && p.windows(2).all(|w| !matches!(w, [Piece::Hole(_), Piece::Hole(_)])) => {
                             let mut m = M::All(0);
                             for h in p { if let Piece::Hole(h) = h { m = m.zip(self.test(&self.hole(*h, Json::No), t, *miss, *id), or) } }
                             return m;
@@ -443,14 +538,12 @@ impl<'c> Frame<'c, '_> {
                 Src::Text(l) => M::Rows(l.span.iter().map(|&(a, b)| q.line(&self.c.text[a as usize..b as usize]) as u8).collect()),
             },
             X::Word(w, id) => {
-                let n = match &self.src { Src::Group(g) => memchr::memchr_iter(HOLE, self.view().skel(*g)).count(), Src::Text(l) => l.nc };
                 let mut m = M::All(0);
-                for h in 0..n { if matches!(m, M::All(1)) { break } m = m.zip(self.each(&self.hole(h, Json::No), &|v| w.matches(v), 0, *id), or) }
+                for h in 0..self.holes() { if matches!(m, M::All(1)) { break } m = m.zip(self.each(&self.hole(h, Json::No), &|v| w.matches(v), 0, *id), or) }
                 m
             }
             X::Time(a, b) => {
-                let f = self.p.names.iter().position(|n| n == "_time").unwrap();
-                let c = self.col(f);
+                let c = self.col(self.p.time_col);
                 match (&c.d, &c.null) {
                     (D::Ms(v), None) => M::Rows(v.iter().map(|t| (a <= t && t < b) as u8).collect()),
                     (D::Ms(v), Some(n)) => M::Rows(v.iter().zip(n).map(|(t, n)| (a <= t && t < b && !n) as u8).collect()),
@@ -466,6 +559,7 @@ impl<'c> Frame<'c, '_> {
         let mut v: Vec<u8> = match &c.d {
             D::Missing => return M::All(miss),
             D::Const(v) => return M::All(f(v) as u8),
+            D::Val(v) => return M::All(f(&v.text()) as u8),
             D::Dict(h, d) => {
                 let on = self.c.memo.borrow().get(&(id, d.id)).cloned();
                 let on = on.unwrap_or_else(|| {
@@ -490,14 +584,17 @@ impl<'c> Frame<'c, '_> {
             match op { Op::Eq => v.iter().map(|&x| (x == n) as u8).collect(), Op::Ne => v.iter().map(|&x| (x != n) as u8).collect(), Op::Lt => v.iter().map(|&x| (x < n) as u8).collect(), Op::Le => v.iter().map(|&x| (x <= n) as u8).collect(), Op::Gt => v.iter().map(|&x| (x > n) as u8).collect(), Op::Ge => v.iter().map(|&x| (x >= n) as u8).collect() }
         };
         let mut v = match (&c.d, t) {
+            (D::Val(v), _) => return M::All(test_value(t, v) as u8),
+            (D::Vals(v), _) => v.iter().map(|v| (!v.is_null() && test_value(t, v)) as u8).collect(),
+            (D::Dict(_, d), _) if d.typed.is_some() => return self.entries(c, &|_| false, &|d| d.typed.as_ref().unwrap().iter().map(|v| (!v.is_null() && test_value(t, v)) as u8).collect(), miss, id),
             (D::Int(v) | D::Pos(v) | D::Ms(v), Test::Num(op, Num::I(n)) | Test::Order(op, Some(Num::I(n)), _)) => ints(v, *op, *n),
             (D::Int(v) | D::Pos(v), Test::Is(x)) => match parse_int(x) { Some(n) => ints(v, Op::Eq, n as i64), None => return M::All(0) },
             (D::Ms(_) | D::Pos(_), _) => { let g = Get::Col(c); (0..self.n).map(|r| match g.v(r) { V::Null => miss, v => test_value(t, &v) as u8 }).collect() }
             (D::Int(_), Test::Like(g)) if g.contains().is_some_and(|l| !l.iter().all(|c| c.is_ascii_digit())) => return M::All(0),
-            (D::Str(s), Test::Like(g)) if g.contains().is_some() => find_all(s, g.contains().unwrap()),
+            (D::Str(s), Test::Like(g)) if g.contains().is_some() => find_all(s, g),
             (D::Dict(..), Test::Like(g)) if g.contains().is_some() => {
                 let l = g.contains().unwrap();
-                let all = |d: &Dict| if matches!(d.d, Data::Int(_)) && !l.iter().all(|c| c.is_ascii_digit()) { vec![0; d.n] } else { find_all(d.s(), l) };
+                let all = |d: &Dict| if matches!(d.d, Data::Int(_)) && !l.iter().all(|c| c.is_ascii_digit()) { vec![0; d.n] } else { find_all(d.s(), g) };
                 return self.entries(c, &|v| g.matches(v), &all, miss, id);
             }
             (D::Dict(_, d), Test::Num(op, Num::I(n)) | Test::Order(op, Some(Num::I(n)), _)) if matches!(d.d, Data::Int(_)) => return self.entries(c, &|_| false, &|d| ints(d.ints().unwrap().0, *op, *n), miss, id),
@@ -509,10 +606,13 @@ impl<'c> Frame<'c, '_> {
 }
 
 /// Which values contain `l`? One pass over all of them; a hit is then assigned to its value.
-fn find_all(s: &Strs, l: &[u8]) -> Vec<u8> {
+fn find_all(s: &Strs, g: &Glob) -> Vec<u8> {
+    let l = g.contains().unwrap();
+    let low = if g.fold { s.buf.to_ascii_lowercase() } else { vec![] };
+    let buf = if g.fold { &low } else { &s.buf };
     let (mut m, mut r, mut from) = (vec![0u8; s.len()], 0, 0);
     let f = memchr::memmem::Finder::new(l);
-    while let Some(i) = f.find(&s.buf[from..]).map(|i| i + from) {
+    while let Some(i) = f.find(&buf[from..]).map(|i| i + from) {
         while s.off[r + 1] as usize <= i { r += 1 }
         // A hit that reaches into the next value is none.
         if i + l.len() <= s.off[r + 1] as usize { m[r] = 1; from = s.off[r + 1] as usize } else { from = i + 1 }
@@ -526,24 +626,157 @@ fn find_all(s: &Strs, l: &[u8]) -> Vec<u8> {
 struct Total { int: i128, nano: i128, f: f64, n: u64 }
 impl Total {
     fn add(&mut self, x: Num) { self.n += 1; match x { Num::I(i) => self.int += i as i128, Num::D(d) => self.nano += d, Num::F(f) => self.f += f } }
+    fn times(&mut self, x: Num, k: u64) { self.n += k; match x { Num::I(i) => self.int += i as i128 * k as i128, Num::D(d) => self.nano += d * k as i128, Num::F(f) => self.f += f * k as f64 } }
     fn merge(&mut self, o: &Total) { self.int += o.int; self.nano += o.nano; self.f += o.f; self.n += o.n }
     fn exact(&self) -> i128 { self.int * NANO + self.nano }
 }
+/// Count, sum and sum of squares: exact for whole numbers of ordinary size, the rest as mean and sum of squared differences.
+#[derive(Clone, Default, Debug)]
+struct Moments { n: i128, s: i128, q: i128, fn_: f64, mean: f64, m2: f64 }
+impl Moments {
+    fn add(&mut self, x: Num, k: u64) {
+        match x { Num::I(i) if i.unsigned_abs() < 1 << 40 => { let (i, k) = (i as i128, k as i128); self.n += k; self.s += i * k; self.q += i * i * k } x => self.join(k as f64, x.f64(), 0.0) }
+    }
+    fn join(&mut self, n: f64, mean: f64, m2: f64) {
+        if n == 0.0 { return }
+        let (t, d) = (self.fn_ + n, mean - self.mean);
+        self.m2 += m2 + d * d * self.fn_ * n / t;
+        self.mean += d * n / t;
+        self.fn_ = t;
+    }
+    fn merge(&mut self, o: &Moments) { self.n += o.n; self.s += o.s; self.q += o.q; self.join(o.fn_, o.mean, o.m2) }
+    /// Number of values and sum of squared differences from their mean.
+    fn parts(&self) -> (f64, f64) {
+        if self.n == 0 { return (self.fn_, self.m2) }
+        let n = self.n as f64;
+        let m2 = match (self.n.checked_mul(self.q), self.s.checked_mul(self.s)) { (Some(a), Some(b)) => (a - b) as f64 / n, _ => self.q as f64 - self.s as f64 / n * self.s as f64 };
+        let mut t = self.clone();
+        t.join(n, self.s as f64 / n, m2);
+        (t.fn_, t.m2)
+    }
+}
+/// What `fieldsummary` knows about a field. Memory is bounded: with very many different values, rare ones are forgotten.
+#[derive(Clone, Default, Debug)]
+struct Tally { n: u64, num: u64, sum: Total, /** with their numbers, if they are any */ min: Option<(V, Option<Num>)>, max: Option<(V, Option<Num>)>, values: FxHashMap<Vec<u8>, u64>, /** the smallest hashes, once values were forgotten: their density tells how many there are */ hashes: Option<BTreeSet<u64>> }
+const KEPT: usize = 5000;
+const HASHES: usize = 4096;
+fn hash(v: &[u8]) -> u64 { xxh3_128(v) as u64 }
+fn note(h: &mut BTreeSet<u64>, x: u64) { if h.len() < HASHES { h.insert(x); } else if *h.last().unwrap() > x && h.insert(x) { h.pop_last(); } }
+impl Tally {
+    fn edge(&mut self, v: &V, x: Option<Num>) {
+        if self.min.as_ref().is_none_or(|m| v.cmp_as(x, &m.0, m.1).is_lt()) { self.min = Some((v.clone(), x)) }
+        if self.max.as_ref().is_none_or(|m| v.cmp_as(x, &m.0, m.1).is_gt()) { self.max = Some((v.clone(), x)) }
+    }
+    fn add(&mut self, v: &V, k: u64) {
+        self.n += k;
+        let x = v.num();
+        self.edge(v, x);
+        if let Some(x) = x { self.num += k; self.sum.times(x, k) }
+        let t = v.text();
+        if let Some(h) = &mut self.hashes { note(h, hash(&t)) }
+        *self.values.entry(t).or_default() += k;
+        self.trim();
+    }
+    fn hashed(&mut self) -> &mut BTreeSet<u64> { let v = &self.values; self.hashes.get_or_insert_with(|| { let mut h = BTreeSet::new(); v.keys().for_each(|k| note(&mut h, hash(k))); h }) }
+    fn trim(&mut self) {
+        if self.values.len() <= 2 * KEPT { return }
+        self.hashed();
+        let mut v: Vec<(Vec<u8>, u64)> = self.values.drain().collect();
+        v.select_nth_unstable_by(KEPT, |a, b| b.1.cmp(&a.1));
+        v.truncate(KEPT);
+        self.values.extend(v);
+    }
+    fn merge(&mut self, mut o: Tally) {
+        if self.hashes.is_some() || o.hashes.is_some() { let h = std::mem::take(o.hashed()); let m = self.hashed(); h.into_iter().for_each(|x| note(m, x)) }
+        self.n += o.n;
+        self.num += o.num;
+        self.sum.merge(&o.sum);
+        [&o.min, &o.max].into_iter().flatten().for_each(|v| self.edge(&v.0, v.1));
+        o.values.into_iter().for_each(|(v, k)| *self.values.entry(v).or_default() += k);
+        self.trim();
+    }
+    fn distinct(&self) -> i64 { match &self.hashes { Some(h) if h.len() == HASHES => ((HASHES - 1) as f64 / (*h.last().unwrap() as f64 / u64::MAX as f64)).round().min(self.n as f64) as i64, Some(h) => h.len() as i64, None => self.values.len() as i64 } }
+    /// Count, distinct count, whether that is exact, largest, mean, smallest, number of numbers, frequent values as JSON.
+    fn row(&self, n: usize) -> Vec<V> {
+        let int = |n: i64| V::Num(Num::I(n));
+        let end = |v: &Option<(V, Option<Num>)>| match v { None => V::Null, Some((V::Str(s), _)) => settled(s), Some((v, _)) => v.clone() };
+        let mut v: Vec<(&Vec<u8>, u64)> = self.values.iter().map(|(v, k)| (v, *k)).collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let mut j = String::from("[");
+        for (i, (v, k)) in v.into_iter().take(n).enumerate() { if i > 0 { j.push(',') } j.push_str("{\"value\":"); json_str(&mut j, v); j.push_str(&format!(",\"count\":{k}}}")) }
+        let mean = if self.num == 0 { V::Null } else { eval::num((self.sum.exact() as f64 / 1e9 + self.sum.f) / self.num as f64) };
+        vec![int(self.n as i64), int(self.distinct()), int(self.hashes.is_none() as i64), end(&self.max), mean, end(&self.min), int(self.num as i64), V::Str((j + "]").into_bytes())]
+    }
+}
 #[derive(Clone, Debug)]
-enum St { Count(u64), Sum(Total), Avg(Total), Min(Option<V>), Max(Option<V>), Dc(FxHashSet<u128>) }
+enum St {
+    Field(Box<Tally>),
+    Count(u64), Sum(Total), Avg(Total), Min(Option<V>), Max(Option<V>), Dc(FxHashSet<u128>),
+    Values(u32, FxHashSet<Vec<u8>>),
+    /// Value and place in the log.
+    List(u32, Vec<(u64, Vec<u8>)>),
+    /// The value with the smallest or largest time and place; the time is 0 for first and last.
+    Edge(bool, Option<(i64, u64)>, V),
+    /// How often every number occurs.
+    Perc(u32, FxHashMap<(u8, u128), u64>),
+    Mode(FxHashMap<Vec<u8>, u64>),
+    Range(Option<(Num, Num)>),
+    Var(bool, bool, Moments),
+}
+fn bits(x: Num) -> (u8, u128) { match x { Num::I(i) => (0, i as i128 as u128), Num::D(d) => (1, d as u128), Num::F(f) => (2, f.to_bits() as u128) } }
+fn unbits((k, b): (u8, u128)) -> Num { match k { 0 => Num::I(b as i64), 1 => Num::D(b as i128), _ => Num::F(f64::from_bits(b as u64)) } }
+/// The value that a text from the log stands for in a result.
+fn settled(s: &[u8]) -> V { Num::parse(s).map_or_else(|| V::Str(s.to_vec()), V::Num) }
 impl St {
-    fn new(f: Func) -> St { match f { Func::Count => St::Count(0), Func::Sum => St::Sum(Total::default()), Func::Avg => St::Avg(Total::default()), Func::Min => St::Min(None), Func::Max => St::Max(None), Func::Dc => St::Dc(Default::default()) } }
+    fn new(f: Func) -> St {
+        match f {
+            Func::Count => St::Count(0), Func::Sum => St::Sum(Total::default()), Func::Avg => St::Avg(Total::default()), Func::Min => St::Min(None), Func::Max => St::Max(None), Func::Dc => St::Dc(Default::default()),
+            Func::Values(n) => St::Values(n, Default::default()), Func::List(n) => St::List(n, vec![]), Func::First | Func::Earliest => St::Edge(false, None, V::Null), Func::Last | Func::Latest => St::Edge(true, None, V::Null),
+            Func::Perc(p) => St::Perc(p, Default::default()), Func::Mode => St::Mode(Default::default()), Func::Summary(_) => St::Field(Default::default()), Func::Range => St::Range(None), Func::Var { all, root } => St::Var(all, root, Moments::default()),
+        }
+    }
+    /// Entries that take memory.
+    fn size(&self) -> usize { match self { St::Dc(s) => s.len(), St::Values(_, s) => s.len(), St::List(_, l) => l.len(), St::Perc(_, m) => m.len(), St::Mode(m) => m.len(), _ => 0 } }
     fn better(&mut self, v: V) {
         let (o, want) = match self { St::Min(o) => (o, Ordering::Less), St::Max(o) => (o, Ordering::Greater), _ => unreachable!() };
         if o.as_ref().is_none_or(|x| v.cmp(x) == want) { *o = Some(v) }
     }
-    fn add(&mut self, v: &V) {
+    fn add(&mut self, v: &V, k: u64) {
         if v.is_null() { return }
         match self {
-            St::Count(n) => *n += 1,
-            St::Sum(t) | St::Avg(t) => if let Some(x) = v.num() { t.add(x) },
+            St::Count(n) => *n += k,
+            St::Sum(t) | St::Avg(t) => if let Some(x) = v.num() { (0..k).for_each(|_| t.add(x)) },
             St::Dc(s) => { s.insert(xxh3_128(&v.text())); }
-            _ => self.better(v.clone()),
+            St::Values(_, s) => { if let V::List(l) = v { s.extend(l.iter().cloned()) } else { s.insert(v.text()); } self.trim() }
+            St::Mode(m) => *m.entry(v.text()).or_default() += k,
+            St::Min(_) | St::Max(_) => self.better(v.clone()),
+            St::Perc(..) | St::Range(_) | St::Var(..) => if let Some(x) = v.num() { self.number(x, k) },
+            St::Field(t) => t.add(v, k),
+            St::List(..) | St::Edge(..) => unreachable!("needs a place"),
+        }
+    }
+    fn number(&mut self, x: Num, k: u64) {
+        match self {
+            St::Perc(_, m) => *m.entry(bits(x)).or_default() += k,
+            St::Range(r) => *r = Some(r.map_or((x, x), |(a, b)| (if x.cmp(a).is_lt() { x } else { a }, if x.cmp(b).is_gt() { x } else { b }))),
+            St::Var(_, _, m) => m.add(x, k),
+            _ => unreachable!(),
+        }
+    }
+    /// `at`: time and place of the value.
+    fn place(&mut self, at: (i64, u64), v: impl FnOnce() -> V) {
+        match self {
+            St::Edge(last, best, x) => if best.is_none_or(|b| if *last { at >= b } else { at < b }) { *best = Some(at); *x = v() },
+            St::List(..) => { let St::List(_, l) = self else { unreachable!() }; match v() { V::List(v) => l.extend(v.into_iter().map(|v| (at.1, v))), v => l.push((at.1, v.text())) } self.trim() }
+            _ => unreachable!(),
+        }
+    }
+    /// Drop what a limited list cannot show any more.
+    fn trim(&mut self) {
+        match self {
+            St::Values(n @ 1.., s) if s.len() > 2 * *n as usize + 64 => { let mut v: Vec<Vec<u8>> = s.drain().collect(); by_value(&mut v); v.truncate(*n as usize); s.extend(v) }
+            St::List(n @ 1.., l) if l.len() > 2 * *n as usize + 64 => { l.sort_by_key(|x| x.0); l.truncate(*n as usize) }
+            _ => {}
         }
     }
     fn merge(&mut self, o: St) {
@@ -552,21 +785,59 @@ impl St {
             (St::Sum(a), St::Sum(b)) | (St::Avg(a), St::Avg(b)) => a.merge(&b),
             (St::Dc(a), St::Dc(mut b)) => { if b.len() > a.len() { std::mem::swap(a, &mut b) } a.extend(b) }
             (St::Min(_), St::Min(Some(v))) | (St::Max(_), St::Max(Some(v))) => self.better(v),
+            (St::Values(_, a), St::Values(_, mut b)) => { if b.len() > a.len() { std::mem::swap(a, &mut b) } a.extend(b); self.trim() }
+            (St::List(_, a), St::List(_, b)) => { a.extend(b); self.trim() }
+            (St::Edge(..), St::Edge(_, Some(at), v)) => self.place(at, || v),
+            (St::Perc(_, a), St::Perc(_, mut b)) => { if b.len() > a.len() { std::mem::swap(a, &mut b) } b.into_iter().for_each(|(k, n)| *a.entry(k).or_default() += n) }
+            (St::Field(a), St::Field(b)) => a.merge(*b),
+            (St::Mode(a), St::Mode(mut b)) => { if b.len() > a.len() { std::mem::swap(a, &mut b) } b.into_iter().for_each(|(k, n)| *a.entry(k).or_default() += n) }
+            (St::Range(_), St::Range(Some((a, b)))) => { self.number(a, 1); self.number(b, 1) }
+            (St::Var(_, _, a), St::Var(_, _, b)) => a.merge(&b),
             _ => {}
         }
     }
     fn result(&self) -> V {
+        let list = |v: Vec<Vec<u8>>| if v.is_empty() { V::Null } else { V::List(v) };
         match self {
             St::Count(n) => V::Num(Num::I(*n as i64)),
             St::Sum(t) if t.n == 0 => V::Null,
             St::Sum(t) => V::Num(if t.f == 0.0 { Num::exact(t.exact()) } else { Num::F(t.exact() as f64 / 1e9 + t.f) }),
             St::Avg(t) if t.n == 0 => V::Null,
             St::Avg(t) => V::Num(Num::F((t.exact() as f64 / 1e9 + t.f) / t.n as f64)),
-            St::Min(v) | St::Max(v) => match v { None => V::Null, Some(V::Str(s)) => Num::parse(s).map_or_else(|| V::Str(s.clone()), V::Num), Some(v) => v.clone() },
+            St::Min(v) | St::Max(v) => match v { None => V::Null, Some(V::Str(s)) => settled(s), Some(v) => v.clone() },
             St::Dc(s) => V::Num(Num::I(s.len() as i64)),
+            St::Values(n, s) => { let mut v: Vec<Vec<u8>> = s.iter().cloned().collect(); by_value(&mut v); if *n > 0 { v.truncate(*n as usize) } list(v) }
+            St::List(n, l) => { let mut l = l.clone(); l.sort_by_key(|x| x.0); if *n > 0 { l.truncate(*n as usize) } list(l.into_iter().map(|x| x.1).collect()) }
+            St::Edge(_, _, v) => if let V::Str(s) = v { settled(s) } else { v.clone() },
+            St::Perc(p, m) => {
+                // The value at place p*n, counted from 0: for the median of an even number the larger one, as in SPL.
+                let mut v: Vec<(Num, u64)> = m.iter().map(|(&k, &n)| (unbits(k), n)).collect();
+                v.sort_by(|a, b| a.0.cmp(b.0));
+                let n: u64 = v.iter().map(|x| x.1).sum();
+                if n == 0 { return V::Null }
+                let mut at = ((n as u128 * *p as u128 / 100_000) as u64).min(n - 1);
+                V::Num(v.into_iter().find(|x| if at < x.1 { true } else { at -= x.1; false }).unwrap().0)
+            }
+            St::Mode(m) => m.iter().map(|(k, n)| (n, V::Str(k.clone()))).min_by(|a, b| b.0.cmp(a.0).then_with(|| a.1.cmp(&b.1))).map_or(V::Null, |x| settled(&x.1.text())),
+            St::Field(_) => unreachable!("a row of its own"),
+            St::Range(r) => r.map_or(V::Null, |(a, b)| eval::arith('-', b, a)),
+            St::Var(all, root, m) => {
+                let (n, m2) = m.parts();
+                if n == 0.0 { return V::Null }
+                // One value has no spread.
+                let v = if n == 1.0 { 0.0 } else { (m2 / if *all { n } else { n - 1.0 }).max(0.0) };
+                eval::num(if *root { v.sqrt() } else { v })
+            }
         }
     }
 }
+/// Numbers by value, then texts.
+fn by_value(v: &mut [Vec<u8>]) { v.sort_by_cached_key(|x| Sorted(V::Str(x.clone()))) }
+struct Sorted(V);
+impl PartialEq for Sorted { fn eq(&self, o: &Sorted) -> bool { self.0.cmp(&o.0).is_eq() } }
+impl Eq for Sorted {}
+impl PartialOrd for Sorted { fn partial_cmp(&self, o: &Sorted) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl Ord for Sorted { fn cmp(&self, o: &Sorted) -> Ordering { self.0.cmp(&o.0) } }
 type Groups = FxHashMap<Vec<u8>, Vec<St>>;
 
 /// Values of a group key, by code.
@@ -581,6 +852,7 @@ enum Arr {
     Sum { v: Vec<(i64, u64)>, bound: i128, rest: Option<Vec<Total>> },
     Best { max: bool, int: Vec<i64>, any: Option<Vec<St>> },
     Dc { codes: Vec<(Rc<Dict>, Vec<u64>)>, hashes: Vec<(u32, u128)> },
+    Any(Vec<St>),
 }
 impl Acc {
     fn new(keys: Vec<KeyVals>, cards: Vec<usize>, rep: Option<Vec<Vec<u32>>>, n: usize, aggs: &[(Func, Option<usize>)]) -> Acc {
@@ -590,15 +862,17 @@ impl Acc {
             Func::Min => Arr::Best { max: false, int: vec![i64::MAX; n], any: None },
             Func::Max => Arr::Best { max: true, int: vec![i64::MIN; n], any: None },
             Func::Dc => Arr::Dc { codes: vec![], hashes: vec![] },
+            f => Arr::Any(vec![St::new(f); n]),
         }).collect();
         Acc { keys, cards, rep, rows: vec![0; n], arrs }
     }
-    fn flush(self, aggs: &[(Func, Option<usize>)], keep_null: bool, out: &mut Groups, held: &AtomicUsize) {
+    fn flush(mut self, aggs: &[(Func, Option<usize>)], keep_null: bool, out: &mut Groups, held: &AtomicUsize) {
         let mut key = vec![];
         let mut slot: FxHashMap<u32, Vec<u8>> = Default::default();
         let dc = self.arrs.iter().any(|a| matches!(a, Arr::Dc { .. }));
         let before = out.len();
         let mut codes = vec![0; self.keys.len()];
+        let mut more = 0;
         for g in 0..self.rows.len() {
             if self.rows[g] == 0 { continue }
             key.clear();
@@ -607,7 +881,7 @@ impl Acc {
             let mut null = false;
             for (k, &c) in self.keys.iter().zip(&codes) {
                 // The common case without a copy of the text.
-                if let KeyVals::Dict(d) = k { if !d.missing(c) { key.push(3); put_bytes(&mut key, d.s().get(c)); continue } }
+                if let KeyVals::Dict(d) = k { if d.typed.is_none() && !d.missing(c) { key.push(3); put_bytes(&mut key, d.s().get(c)); continue } }
                 let v = k.v(c);
                 null |= v.is_null();
                 v.key(&mut key);
@@ -615,8 +889,9 @@ impl Acc {
             if null && !keep_null { continue }
             if dc { slot.insert(g as u32, key.clone()); }
             let group = match out.get_mut(&key) { Some(g) => g, None => out.entry(key.clone()).or_insert_with(|| aggs.iter().map(|a| St::new(a.0)).collect()) };
-            for (st, a) in group.iter_mut().zip(&self.arrs) {
+            for (st, a) in group.iter_mut().zip(&mut self.arrs) {
                 match (st, a) {
+                    (st, Arr::Any(v)) => { let n = st.size(); st.merge(std::mem::replace(&mut v[g], St::Count(0))); more += st.size().saturating_sub(n) }
                     (St::Count(n), Arr::Rows) => *n += self.rows[g] as u64,
                     (St::Count(n), Arr::Count(v)) => *n += v[g] as u64,
                     (St::Sum(t) | St::Avg(t), Arr::Sum { v, rest, .. }) => { t.int += v[g].0 as i128; t.n += v[g].1; if let Some(r) = rest { t.merge(&r[g]) } }
@@ -628,7 +903,7 @@ impl Acc {
                 }
             }
         }
-        let mut new = out.len() - before;
+        let mut new = out.len() - before + more;
         for (i, a) in self.arrs.into_iter().enumerate() {
             let Arr::Dc { codes, hashes } = a else { continue };
             let mut put = |g: u32, h: u128| if let Some(k) = slot.get(&g) { if let St::Dc(s) = &mut out.get_mut(k).unwrap()[i] { new += s.insert(h) as usize } };
@@ -645,7 +920,7 @@ impl Acc {
 }
 
 /// The aggregation that runs inside the cells.
-struct AggPlan { keys: Vec<usize>, span: Option<(i64, i64)>, aggs: Vec<(Func, Option<usize>)>, keep_null: bool }
+struct AggPlan { keys: Vec<usize>, span: Option<(i64, i64)>, /** column of `_time`, if it is needed */ time: usize, aggs: Vec<(Func, Option<usize>)>, keep_null: bool }
 const DENSE: usize = 1 << 18;
 #[derive(Default)]
 struct Accs { shared: Vec<(Vec<u8>, Acc)>, own: Vec<Acc> }
@@ -659,7 +934,7 @@ macro_rules! rows { ($n:expr, $sel:expr, $g:expr, |$r:ident, $k:ident| $b:expr) 
     (Some(s), Some(g)) => for (&r, &k) in s.iter().zip(g.iter()) { let ($r, $k) = (r as usize, k as usize); $b },
 } } }
 impl Frame<'_, '_> {
-    fn aggregate(&self, a: &AggPlan, sel: &Sel, times: Option<(i64, i64)>, out: &mut Accs) {
+    fn aggregate(&self, a: &AggPlan, unit: usize, sel: &Sel, times: Option<(i64, i64)>, out: &mut Accs) {
         let n = self.n;
         let m = sel.as_ref().map_or(n, |s| s.len());
         let cols: Vec<Rc<Col>> = a.keys.iter().map(|&f| self.col(f)).collect();
@@ -681,7 +956,7 @@ impl Frame<'_, '_> {
         let mut cards: Vec<usize> = vec![];
         let mut codes: Vec<Option<Rc<Vec<u32>>>> = vec![]; // for all rows
         if let Some((span, off)) = a.span {
-            let c = self.col(self.p.time_col);
+            let c = self.col(a.time);
             let D::Ms(t) = &c.d else { return };
             let b = |t: i64| (t - off).div_euclid(span);
             let null = |r: usize| c.null.as_ref().is_some_and(|n| n[r]);
@@ -707,13 +982,19 @@ impl Frame<'_, '_> {
         for c in &cols {
             match &c.d {
                 D::Dict(h, d) => { put_var(&mut sig, d.id as u64 * 2); cards.push(d.n); codes.push(Some(self.codes(*h))); keys.push(KeyVals::Dict(d.clone())) }
-                D::Const(_) | D::Missing => { let v = Get::Col(c).v(0); put_var(&mut sig, 1); v.key(&mut sig); cards.push(1); codes.push(None); keys.push(KeyVals::One(v)) }
+                D::Const(_) | D::Missing | D::Val(_) => { let v = Get::Col(c).v(0); put_var(&mut sig, 1); v.key(&mut sig); cards.push(1); codes.push(None); keys.push(KeyVals::One(v)) }
                 _ => {
                     share = false;
                     let g = self.get(c);
                     let mut l = Intern::default();
                     let mut k = vec![0; n];
-                    match sel { None => (0..n).for_each(|r| k[r] = l.code(g.v(r))), Some(s) => s.iter().for_each(|&r| k[r as usize] = l.code(g.v(r as usize))) }
+                    // Neighbouring rows often have the same time.
+                    let mut last = None;
+                    if let (D::Ms(t), None) = (&c.d, &c.null) {
+                        let mut at: FxHashMap<i64, u32> = Default::default();
+                        let mut code = |t: i64| match last { Some((x, k)) if x == t => k, _ => { let k = *at.entry(t).or_insert_with(|| { l.v.push(V::Time(t)); l.v.len() as u32 - 1 }); last = Some((t, k)); k } };
+                        match sel { None => (0..n).for_each(|r| k[r] = code(t[r])), Some(s) => s.iter().for_each(|&r| k[r as usize] = code(t[r as usize])) }
+                    } else { match sel { None => (0..n).for_each(|r| k[r] = l.code(g.v(r))), Some(s) => s.iter().for_each(|&r| k[r as usize] = l.code(g.v(r as usize))) } }
                     cards.push(l.v.len());
                     codes.push(Some(Rc::new(k)));
                     keys.push(KeyVals::List(l.v));
@@ -804,9 +1085,37 @@ impl Frame<'_, '_> {
                         rows!(n, sel, gid, |r, g| p.push((g as u64) << 32 | k[r] as u64));
                         p.sort_unstable();
                         p.dedup();
-                        for x in p { any[(x >> 32) as usize].add(&d.v(x as u32 as usize)) }
-                    } else { let get = self.get(&c); rows!(n, sel, gid, |r, g| any[g].add(&get.v(r))) }
+                        for x in p { any[(x >> 32) as usize].add(&d.v(x as u32 as usize), 1) }
+                    } else { let get = self.get(&c); rows!(n, sel, gid, |r, g| any[g].add(&get.v(r), 1)) }
                 }
+                Arr::Any(v) if matches!(f, Func::List(_) | Func::First | Func::Last | Func::Earliest | Func::Latest) => {
+                    let (get, time) = (self.get(&c), f.timed().then(|| self.col(a.time)));
+                    let mut p: Vec<(u32, u32)> = Vec::with_capacity(m);
+                    rows!(n, sel, gid, |r, g| p.push((r as u32, g as u32)));
+                    // From the end, so that the first value seen is mostly the one that stays.
+                    if matches!(f, Func::Last | Func::Latest) { p.reverse() }
+                    let gaps = if let D::Dict(h, d) = &c.d { d.miss.as_ref().map(|m| (self.codes(*h), m)) } else { None };
+                    let missing = |r: usize| null(r) || gaps.as_ref().is_some_and(|(k, m)| m[k[r] as usize]);
+                    for (r, g) in p {
+                        let r = r as usize;
+                        if missing(r) { continue }
+                        let t = match &time { None => 0, Some(t) => match (&t.d, &t.null) { (D::Ms(_), Some(n)) if n[r] => continue, (D::Ms(t), _) => t[r], _ => break } };
+                        v[g as usize].place((t, (unit as u64) << 32 | self.line(r) as u64), || get.v(r));
+                    }
+                }
+                Arr::Any(v) => match &c.d {
+                    D::Const(_) | D::Val(_) if gid.is_none() => v[0].add(&Get::Col(&c).v(0), m as u64),
+                    D::Dict(h, d) => {
+                        // Each combination of group and value once, with its number.
+                        let k = self.codes(*h);
+                        let mut p = Vec::with_capacity(m);
+                        rows!(n, sel, gid, |r, g| p.push((g as u64) << 32 | k[r] as u64));
+                        p.sort_unstable();
+                        for x in p.chunk_by(|a, b| a == b) { v[(x[0] >> 32) as usize].add(&d.v(x[0] as u32 as usize), x.len() as u64) }
+                    }
+                    D::Int(x) if !matches!(f, Func::Values(_) | Func::Mode | Func::Summary(_)) => rows!(n, sel, gid, |r, g| if !null(r) { v[g].number(Num::I(x[r]), 1) }),
+                    _ => { let get = self.get(&c); rows!(n, sel, gid, |r, g| v[g].add(&get.v(r), 1)) }
+                },
                 Arr::Dc { codes, hashes } => if let D::Dict(h, d) = &c.d {
                     let k = self.codes(*h);
                     let i = codes.iter().position(|x| x.0.id == d.id).unwrap_or_else(|| { codes.push((d.clone(), vec![])); codes.len() - 1 });
@@ -842,12 +1151,14 @@ impl Accs {
 /// A cell, or a stretch of lines that are not in a part yet.
 struct Unit { src: Where, at: Option<u64>, /** no line needs a test of its time */ in_time: bool, times: Option<(i64, i64)> }
 enum Where { Cell(usize, usize), Text(usize, usize, usize) }
-struct Plan { names: Vec<String>, defs: Defs, time_field: usize, time_col: usize, filter: X, time: Option<(i64, i64)>, agg: Option<AggPlan>, sort: Vec<(usize, bool)>, limit: usize }
+struct Plan { names: Vec<String>, calc: Vec<Option<E>>, defs: Defs, time_field: usize, time_col: usize, /** tested one after the other */ filter: Vec<X>, time: Option<(i64, i64)>, agg: Option<AggPlan>, sort: Vec<(usize, bool)>, limit: usize, dedup: Option<Dedup> }
+/// Places of the fields in a row.
+struct Dedup { n: usize, at: Vec<usize>, empty: bool }
 /// Where a row of the answer came from: unit, frame (0: text), row in it, line number.
 #[derive(Clone, Copy)]
 struct At { unit: u32, group: u32, row: u32, line: u32 }
 struct Row { v: Vec<V>, at: Option<At> }
-struct Job<'a> { parts: Vec<Option<Arc<Core>>>, tails: Vec<&'a [u8]>, units: Vec<Unit>, stop: AtomicBool, why: Mutex<Option<Result<&'static str, String>>>, held: AtomicUsize, bytes: AtomicU64, read: AtomicUsize, untimed: AtomicU64, deadline: Option<Instant>, o: &'a Options }
+struct Job<'a> { parts: Vec<Option<Arc<Core>>>, tails: Vec<&'a [u8]>, units: Vec<Unit>, stop: AtomicBool, why: Mutex<Option<Result<&'static str, String>>>, held: AtomicUsize, bytes: AtomicU64, read: AtomicUsize, untimed: AtomicU64, deadline: Option<Instant>, progress: Option<(Arc<dyn Fn(usize, usize) + Send + Sync>, AtomicUsize)>, o: &'a Options }
 struct Worker<'a> { job: &'a Job<'a>, open: Option<(usize, Store)>, skels: FxHashMap<Vec<u8>, Rc<Resolved>> }
 impl Drop for Worker<'_> { fn drop(&mut self) { self.close() } }
 impl<'a> Worker<'a> {
@@ -855,7 +1166,7 @@ impl<'a> Worker<'a> {
     fn resolve(&mut self, p: &Plan, skel: &[u8]) -> Rc<Resolved> {
         if let Some(r) = self.skels.get(skel) { return r.clone() }
         let mut all = p.defs.resolve(skel);
-        let r = Rc::new(Resolved { fields: p.names.iter().map(|n| all.iter().position(|x| x.0 == *n).map(|i| all.swap_remove(i).1)).collect(), time: if p.defs.time.is_some() { None } else { fields::time_hole(skel) } });
+        let r = Rc::new(Resolved { fields: p.names.iter().zip(&p.calc).map(|(n, c)| if c.is_some() { None } else { all.iter().position(|x| x.0 == *n) }.map(|i| all.swap_remove(i).1)).collect(), time: if p.defs.time.is_some() { None } else { fields::time_hole(skel) } });
         if self.skels.len() >= 4096 { self.skels.clear() }
         self.skels.insert(skel.to_vec(), r.clone());
         r
@@ -874,9 +1185,9 @@ impl<'a> Worker<'a> {
         let r = guard(|| {
             let (st, view) = match (&store, &unit.src) { (Some((_, s)), Where::Cell(_, ci)) => (Some((s, *ci)), Some(s.view(*ci))), _ => (None, None) };
             let raw = view.as_ref().map_or(Some(text), |v| v.raw());
-            let c = Cell { st, view, text: raw.unwrap_or_default(), at: unit.at, dicts: Default::default(), memo: Default::default(), hits: Default::default(), order: OnceCell::new(), starts: OnceCell::new() };
+            let c = Cell { st, view, text: raw.unwrap_or_default(), at: unit.at, dicts: Default::default(), memo: Default::default(), hits: Default::default(), calc: Default::default(), ids: Default::default(), order: OnceCell::new(), starts: OnceCell::new() };
             let c = &c;
-            let mut go = |n: usize, r: Rc<Resolved>, src: Src| f(&Frame { c, p, n, r, src, cols: RefCell::new(vec![None; p.names.len()]) });
+            let mut go = |n: usize, r: Rc<Resolved>, src: Src| f(&Frame { c, p, n, r, src, cols: RefCell::new(vec![None; p.names.len()]), want: RefCell::new(None) });
             for g in 0..c.view.as_ref().map_or(0, |v| v.groups()) { let v = c.view.as_ref().unwrap(); let r = self.resolve(p, v.skel(g)); go(v.rows(g), r, Src::Group(g)) }
             if !c.text.is_empty() { for l in split_lines(&c.text) { let r = self.resolve(p, &l.skel); go(l.nos.len(), r, Src::Text(l)) } }
         });
@@ -884,10 +1195,25 @@ impl<'a> Worker<'a> {
         if let Err(e) = r { crate::disk::corrupt(match unit.src { Where::Cell(_, ci) => format!("cell {ci} of {e}"), _ => e }) }
     }
 }
+/// The rows of `sel` for which `m` is yes. None: there is none.
+fn narrow(sel: Sel, n: usize, m: M) -> Option<Sel> {
+    let v = match m { M::All(1) => return Some(sel), M::All(_) => return None, M::Rows(v) => v };
+    let s: Vec<u32> = match sel {
+        Some(s) => s.into_iter().filter(|&r| v[r as usize] == 1).collect(),
+        None => {
+            let k = v.iter().filter(|&&x| x == 1).count();
+            if k == n { return Some(None) }
+            let mut s = Vec::with_capacity(k);
+            v.iter().enumerate().for_each(|(i, &x)| if x == 1 { s.push(i as u32) });
+            s
+        }
+    };
+    (!s.is_empty()).then_some(Some(s))
+}
 impl Job<'_> {
     /// The rows of a frame that pass the filter. None: no row does.
     fn select(&self, p: &Plan, u: &Unit, f: &Frame) -> Option<Sel> {
-        let mut m = f.eval(&p.filter);
+        let mut m = f.eval(&p.filter[0]);
         if let (Some((a, b)), false) = (p.time, u.in_time) {
             if !matches!(m, M::All(0 | 2)) { m = m.zip(f.eval(&X::Time(a, b)), and) }
             if u.times.is_none() {
@@ -895,18 +1221,13 @@ impl Job<'_> {
                 self.untimed.fetch_add(match (&c.d, &c.null) { (D::Missing, _) => f.n as u64, (_, Some(n)) => n.iter().filter(|&&x| x).count() as u64, _ => 0 }, Relaxed);
             }
         }
-        match m {
-            M::All(1) => Some(None),
-            M::All(_) => None,
-            M::Rows(v) => {
-                let n = v.iter().filter(|&&x| x == 1).count();
-                if n == 0 { None } else if n == v.len() { Some(None) } else {
-                    let mut s = Vec::with_capacity(n);
-                    v.iter().enumerate().for_each(|(i, &x)| if x == 1 { s.push(i as u32) });
-                    Some(Some(s))
-                }
-            }
+        let mut sel = narrow(None, f.n, m)?;
+        for x in &p.filter[1..] {
+            *f.want.borrow_mut() = sel.clone();
+            sel = narrow(sel, f.n, f.eval(x))?;
         }
+        *f.want.borrow_mut() = sel.clone();
+        Some(sel)
     }
 }
 impl Job<'_> {
@@ -930,6 +1251,7 @@ impl Job<'_> {
                 let i = next.fetch_add(1, Relaxed);
                 let Some(&u) = units.get(i) else { break };
                 let n = guard(|| f(&mut w, &mut t, u)).unwrap_or_else(|e| { bad.lock().unwrap().push((u, e)); 0 });
+                if let Some((f, done)) = &self.progress { f(done.fetch_add(1, Relaxed) + 1, units.len()) }
                 if enough < usize::MAX {
                     let p = &mut *prefix.lock().unwrap();
                     p.2.insert(i, n);
@@ -996,6 +1318,46 @@ impl Table {
         self.rows.retain(|r| x.row(&|f| at[f].map_or(V::Null, |i| r.v[i].clone())) == 1);
         Ok(())
     }
+    /// Place of a column; it is added if it does not exist.
+    fn place(&mut self, n: &str) -> usize {
+        self.names.iter().position(|x| x == n).unwrap_or_else(|| { self.names.push(n.into()); self.rows.iter_mut().for_each(|r| r.v.push(V::Null)); self.names.len() - 1 })
+    }
+    fn calc(&mut self, set: &[(String, E)], lenient: bool) -> Result<(), String> {
+        for (n, e) in set {
+            let mut names = Names::default();
+            let e = e.bind(&mut |n| names.of(n));
+            let at = names.v.iter().map(|f| if lenient && !n.starts_with('\0') { Ok(self.names.iter().position(|x| x == f)) } else { self.find(f) }).collect::<Result<Vec<_>, _>>()?;
+            let i = self.place(n);
+            for r in &mut self.rows {
+                let v = e.val(&|f| at[f].map_or(V::Null, |i| r.v[i].clone()));
+                r.v[i] = if n.starts_with('\0') { v } else { eval::assign(n, v) };
+            }
+        }
+        // Names of steps in between.
+        let keep: Vec<usize> = (0..self.names.len()).filter(|&i| !self.names[i].starts_with('\0')).collect();
+        if keep.len() < self.names.len() { self.pick(&keep) }
+        Ok(())
+    }
+    fn pick(&mut self, at: &[usize]) {
+        self.names = at.iter().map(|&i| self.names[i].clone()).collect();
+        self.rows.iter_mut().for_each(|r| r.v = at.iter().map(|&i| r.v[i].clone()).collect());
+    }
+    fn rename(&mut self, l: &[(String, String)]) -> Result<(), String> {
+        for (a, b) in l {
+            let Some(i) = self.find(a)? else { continue };
+            if a == b { continue }
+            let keep: Vec<usize> = (0..self.names.len()).filter(|&k| k == i || self.names[k] != *b).collect();
+            self.names[i] = b.clone();
+            if keep.len() < self.names.len() { self.pick(&keep) }
+        }
+        Ok(())
+    }
+    fn dedup(&mut self, n: usize, fields: &[String], empty: bool) -> Result<(), String> {
+        let at = fields.iter().map(|f| self.find(f)).collect::<Result<Vec<_>, _>>()?;
+        if at.iter().any(|i| i.is_none()) { if !empty { self.rows.clear() } return Ok(()) }
+        dedup(&mut self.rows, &Dedup { n, at: at.into_iter().flatten().collect(), empty });
+        Ok(())
+    }
     fn sort(&mut self, keys: &[(String, bool)], n: usize) -> Result<(), String> {
         let k = keys.iter().map(|(f, d)| Ok(self.find(f)?.map(|i| (i, *d)))).collect::<Result<Vec<_>, String>>()?;
         let k: Vec<(usize, bool)> = k.into_iter().flatten().collect();
@@ -1006,19 +1368,42 @@ impl Table {
     fn group(&self, a: &AggPlan, names: &[String]) -> Result<Groups, String> {
         let at = names.iter().map(|n| self.find(n)).collect::<Result<Vec<_>, _>>()?;
         let get = |r: &Row, f: usize| at[f].map_or(V::Null, |i| r.v[i].clone());
-        let time = if a.span.is_some() { self.find("_time")? } else { None };
+        let time = if a.span.is_some() { at[a.time] } else { None };
         let mut out = Groups::default();
-        for r in &self.rows {
+        for (i, r) in self.rows.iter().enumerate() {
             let mut key = vec![];
             if let Some((span, off)) = a.span { let Some(V::Time(t)) = time.map(|i| &r.v[i]) else { continue }; V::Time((t - off).div_euclid(span) * span + off).key(&mut key) }
             let k: Vec<V> = a.keys.iter().map(|&f| get(r, f)).collect();
             if !a.keep_null && k.iter().any(|v| v.is_null()) { continue }
             k.iter().for_each(|v| v.key(&mut key));
             let st = out.entry(key).or_insert_with(|| a.aggs.iter().map(|a| St::new(a.0)).collect());
-            for (s, a) in st.iter_mut().zip(&a.aggs) { match a.1 { None => if let St::Count(n) = s { *n += 1 }, Some(f) => s.add(&get(r, f)) } }
+            for (s, (func, f)) in st.iter_mut().zip(&a.aggs) {
+                match (s, f) {
+                    (St::Count(n), None) => *n += 1,
+                    (s @ (St::List(..) | St::Edge(..)), Some(f)) => {
+                        let v = get(r, *f);
+                        let t = if func.timed() { match get(r, a.time) { V::Time(t) => t, _ => continue } } else { 0 };
+                        if !v.is_null() { s.place((t, i as u64), || v) }
+                    }
+                    (s, Some(f)) => s.add(&get(r, *f), 1),
+                    _ => unreachable!(),
+                }
+            }
         }
         Ok(out)
     }
+}
+/// Keep the first rows of every combination of values.
+fn dedup(rows: &mut Vec<Row>, d: &Dedup) {
+    let mut seen: FxHashMap<Vec<u8>, usize> = Default::default();
+    let mut k = vec![];
+    rows.retain(|r| {
+        // Rows without a value are not compared.
+        if d.at.iter().any(|&i| r.v[i].is_null()) { return d.empty }
+        k.clear();
+        d.at.iter().for_each(|&i| put_bytes(&mut k, &r.v[i].text()));
+        match seen.get_mut(&k) { Some(n) => { *n += 1; *n <= d.n } None => { seen.insert(k.clone(), 1); true } }
+    });
 }
 /// Stable. The numbers in the sort columns are parsed once.
 fn sort_rows(rows: &mut Vec<Row>, k: &[(usize, bool)]) {
@@ -1033,15 +1418,16 @@ fn by_keys(k: &[(usize, bool)], a: &[V], b: &[V]) -> Ordering {
 fn agg_plan(c: &Cmd, names: &mut Names, tz: i64, span: Option<i64>) -> Option<AggPlan> {
     let mut list = |a: &[Agg]| a.iter().map(|a| (a.f, a.field.as_ref().map(|f| names.of(f)))).collect::<Vec<_>>();
     Some(match c {
-        Cmd::Stats { aggs, by } => { let aggs = list(aggs); AggPlan { keys: by.iter().map(|f| names.of(f)).collect(), span: None, aggs, keep_null: false } }
-        Cmd::Timechart { agg, by, .. } => { let aggs = list(agg); let s = span.unwrap(); AggPlan { keys: by.iter().map(|f| names.of(f)).collect(), span: Some((s, origin(s, tz))), aggs, keep_null: true } }
-        Cmd::Top { fields, by, .. } => AggPlan { keys: by.iter().chain(fields).map(|f| names.of(f)).collect(), span: None, aggs: vec![(Func::Count, None)], keep_null: false },
+        Cmd::Stats { aggs, by } => { let aggs = list(aggs); AggPlan { keys: by.iter().map(|f| names.of(f)).collect(), span: None, time: if aggs.iter().any(|a| a.0.timed()) { names.of("_time") } else { 0 }, aggs, keep_null: false } }
+        Cmd::Timechart { agg, by, .. } => { let aggs = list(agg); let s = span.unwrap(); AggPlan { keys: by.iter().map(|f| names.of(f)).collect(), span: Some((s, origin(s, tz))), time: names.of("_time"), aggs, keep_null: true } }
+        Cmd::Top { fields, by, .. } => AggPlan { keys: by.iter().chain(fields).map(|f| names.of(f)).collect(), span: None, time: 0, aggs: vec![(Func::Count, None)], keep_null: false },
+        Cmd::Summary { n, fields } => AggPlan { keys: vec![], span: None, time: 0, aggs: fields.iter().flatten().map(|f| (Func::Summary(*n), Some(names.of(f)))).collect(), keep_null: false },
         _ => return None,
     })
 }
 /// Turn groups into the table that the command shows.
 fn finish(c: &Cmd, g: Groups, span: Option<i64>, tz: i64, range: (Option<i64>, Option<i64>)) -> Result<Table, String> {
-    let nk = match c { Cmd::Stats { by, .. } => by.len(), Cmd::Timechart { by, .. } => 1 + by.is_some() as usize, Cmd::Top { fields, by, .. } => fields.len() + by.len(), _ => unreachable!() };
+    let nk = match c { Cmd::Stats { by, .. } => by.len(), Cmd::Timechart { by, .. } => 1 + by.is_some() as usize, Cmd::Top { fields, by, .. } => fields.len() + by.len(), Cmd::Summary { .. } => 0, _ => unreachable!() };
     let v: Vec<(Vec<V>, Vec<St>)> = g.into_iter().map(|(k, s)| { let p = &mut 0; ((0..nk).map(|_| V::from_key(&k, p)).collect(), s) }).collect();
     let all: Vec<(usize, bool)> = (0..nk).map(|i| (i, false)).collect();
     // Parse every key once, not in every comparison.
@@ -1054,6 +1440,11 @@ fn finish(c: &Cmd, g: Groups, span: Option<i64>, tz: i64, range: (Option<i64>, O
             // Without `by` there is always an answer, also for no rows at all.
             if by.is_empty() && v.is_empty() { v.push((vec![], aggs.iter().map(|a| St::new(a.f)).collect())) }
             Table { names: by.iter().cloned().chain(aggs.iter().map(|a| a.name.clone())).collect(), rows: v.into_iter().map(|(k, s)| row(k.into_iter().chain(s.iter().map(|s| s.result())).collect())).collect(), open: false }
+        }
+        Cmd::Summary { n, fields } => {
+            let mut rows: Vec<Row> = v.pop().map_or(vec![], |x| x.1).into_iter().zip(fields.iter().flatten()).filter_map(|(s, f)| match s { St::Field(t) if t.n > 0 => Some(row(std::iter::once(V::Str(f.clone().into_bytes())).chain(t.row(*n as usize)).collect())), _ => None }).collect();
+            rows.sort_by(|a, b| a.v[0].text().cmp(&b.v[0].text()));
+            Table { names: ["field", "count", "distinct_count", "is_exact", "max", "mean", "min", "numeric_count", "values"].map(String::from).to_vec(), rows, open: false }
         }
         Cmd::Top { n, fields, by, rare } => {
             let nb = by.len();
@@ -1118,15 +1509,23 @@ fn finish(c: &Cmd, g: Groups, span: Option<i64>, tz: i64, range: (Option<i64>, O
 // ---------------------------------------------------------------- the program
 
 fn used(e: &Expr, f: &mut dyn FnMut(&str)) {
-    match e { Expr::And(v) | Expr::Or(v) => v.iter().for_each(|e| used(e, f)), Expr::Not(e) => used(e, f), Expr::Test { field, .. } => f(field), Expr::Null(x) => f(x), Expr::Fields(a, _, b) => { f(a); f(b) } _ => {} }
+    match e { Expr::And(v) | Expr::Or(v) => v.iter().for_each(|e| used(e, f)), Expr::Not(e) => used(e, f), Expr::Test { field, .. } => f(field), Expr::Null(x) => f(x), Expr::Fields(a, _, b) => { f(a); f(b) } Expr::Calc(e) => e.fields(&mut |n, _| f(n)), _ => {} }
 }
+/// Does it look for text anywhere in the line?
+fn words(e: &Expr) -> bool { match e { Expr::And(v) | Expr::Or(v) => v.iter().any(words), Expr::Not(e) => words(e), Expr::Text(_) | Expr::Word(_) | Expr::Fold(..) => true, _ => false } }
 /// Fields that a command reads.
 fn reads(c: &Cmd) -> Vec<String> {
     let mut v: Vec<String> = vec![];
     match c {
-        Cmd::Where(e) => used(e, &mut |f| v.push(f.into())),
+        Cmd::Where(e) | Cmd::Search(e) => used(e, &mut |f| v.push(f.into())),
+        // What one assignment defines, the next ones read.
+        Cmd::Eval { set, .. } => { let mut new: Vec<&str> = vec![]; for (n, e) in set { e.fields(&mut |f, _| if !new.contains(&f) { v.push(f.into()) }); new.push(n) } }
+        Cmd::Rename(l) => { let mut new: Vec<&str> = vec![]; for (a, b) in l { if !new.contains(&&a[..]) { v.push(a.clone()) } new.push(b) } }
+        Cmd::Table(names) | Cmd::Dedup { fields: names, .. } => v.extend(names.iter().cloned()),
+        Cmd::Fill(_) | Cmd::Lookup { .. } | Cmd::Names => {}
+        Cmd::Summary { fields, .. } => v.extend(fields.iter().flatten().cloned()),
         Cmd::Fields { remove, names } => if !remove { v.extend(names.iter().cloned()) },
-        Cmd::Stats { aggs, by } => { v.extend(by.iter().cloned()); v.extend(aggs.iter().filter_map(|a| a.field.clone())) }
+        Cmd::Stats { aggs, by } => { if aggs.iter().any(|a| a.f.timed()) { v.push("_time".into()) } v.extend(by.iter().cloned()); v.extend(aggs.iter().filter_map(|a| a.field.clone())) }
         Cmd::Timechart { agg, by, .. } => { v.push("_time".into()); v.extend(by.iter().cloned()); v.extend(agg.iter().filter_map(|a| a.field.clone())) }
         Cmd::Top { fields, by, .. } => v.extend(by.iter().chain(fields).cloned()),
         Cmd::Sort { keys, .. } => v.extend(keys.iter().map(|k| k.0.clone())),
@@ -1134,62 +1533,149 @@ fn reads(c: &Cmd) -> Vec<String> {
     }
     v
 }
-fn transforms(c: &Cmd) -> bool { matches!(c, Cmd::Stats { .. } | Cmd::Timechart { .. } | Cmd::Top { .. }) }
+fn transforms(c: &Cmd) -> bool { matches!(c, Cmd::Stats { .. } | Cmd::Timechart { .. } | Cmd::Top { .. } | Cmd::Summary { .. } | Cmd::Names) }
 
-pub fn search(db: &Db, text: &str, o: &Options) -> Result<Answer, String> { execute(db, &parse(text, o.now, o.tz)?, o, o.timeout.map(|t| Instant::now() + t)) }
+pub fn search(db: &Db, text: &str, o: &Options) -> Result<Answer, String> {
+    let mut p = parse(text, o.now, o.tz)?;
+    if o.ignore_case {
+        p.filter = p.filter.fold();
+        for c in &mut p.cmds { if let Cmd::Search(e) = c { *e = std::mem::replace(e, Expr::All).fold() } }
+    }
+    let dir = o.lookups.clone().unwrap_or_else(|| db.dir.join("lookups"));
+    for c in &mut p.cmds { if let Cmd::Lookup { table, keys, out, new } = c { *c = joined(&dir, table, keys, out.as_deref(), *new, o.ignore_case)? } }
+    let deadline = o.timeout.map(|t| Instant::now() + t);
+    if let Some(i) = p.cmds.iter().position(|c| matches!(c, Cmd::Summary { fields: None, .. })).filter(|&i| !p.cmds[..i].iter().any(transforms)) {
+        // First find out which fields the lines have.
+        let n = p.cmds.iter().position(|c| !streams(c)).unwrap().min(i);
+        let a = execute(db, &Program { filter: p.filter.clone(), from: p.from, to: p.to, cmds: p.cmds[..n].iter().cloned().chain([Cmd::Names]).collect() }, o, deadline, true)?;
+        let mut s = Scope::default();
+        for c in &p.cmds[..i] { s.step(c)? }
+        let mut v: Vec<String> = a.rows.iter().map(|r| String::from_utf8_lossy(&r[0].text()).into_owned()).chain(s.new.iter().cloned()).filter(|f| !f.starts_with(['_', '\0']) && s.sees(f)).collect();
+        v.sort();
+        v.dedup();
+        let Cmd::Summary { fields, .. } = &mut p.cmds[i] else { unreachable!() };
+        *fields = Some(v);
+    }
+    execute(db, &p, o, deadline, false)
+}
+/// `lookup` as calculations: the row first, then a value for every column.
+fn joined(dir: &std::path::Path, name: &str, keys: &[(String, String)], out: Option<&[(String, String)]>, new: bool, fold: bool) -> Result<Cmd, String> {
+    let cols: Vec<String> = keys.iter().map(|k| k.0.clone()).collect();
+    let t = Arc::new(table::Table::load(dir, name, &cols, fold)?);
+    let out = out.map_or_else(|| t.columns.iter().filter(|c| !cols.contains(c)).map(|c| (c.clone(), c.clone())).collect(), |o| o.to_vec());
+    let field = |f: &str| E::Field(f.into(), 0);
+    let mut set = vec![("\0row".to_string(), E::Find(t.clone(), keys.iter().map(|k| field(&k.1)).collect()))];
+    for (c, f) in out {
+        if f.starts_with('_') || f.is_empty() { return Err(format!("lookup: the name `{f}` is not possible; use `as`")) }
+        let cell = E::Cell(t.clone(), t.column(&c).map_err(|e| format!("lookup: {name}: {e}"))?, field("\0row").into());
+        set.push((f.clone(), if new { E::Call(eval::F::Coalesce, vec![field(&f), cell], 0) } else { cell }));
+    }
+    Ok(Cmd::Eval { set, lenient: true })
+}
+/// Commands that look at one line at a time.
+fn streams(c: &Cmd) -> bool { matches!(c, Cmd::Where(_) | Cmd::Search(_) | Cmd::Eval { .. } | Cmd::Rename(_) | Cmd::Fields { .. } | Cmd::Table(_) | Cmd::Fill(_)) }
 
-fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> Result<Answer, String> {
-    let mut ans = Answer { damaged: db.damaged(), ..Default::default() };
-    // `where` directly behind the search is part of the filter: a row passes if every condition is true.
-    let mut conds = vec![prog.filter.clone()];
-    let mut rest: Vec<Cmd> = vec![];
-    // Which fields are visible decides what `fields` leaves over for later commands.
-    let (mut only, mut gone): (Option<Vec<String>>, Vec<String>) = (None, vec![]);
-    let mut events = true;
-    for c in &prog.cmds {
-        if events {
-            for f in reads(c) {
-                if gone.contains(&f) || only.as_ref().is_some_and(|o| !o.contains(&f)) && !f.starts_with('_') { return Err(format!("`{f}` was removed by an earlier `fields` command")) }
-            }
-            match c {
-                Cmd::Where(e) if rest.is_empty() => { conds.push(e.clone()); continue }
-                Cmd::Fields { remove, names } => {
-                    if names.iter().any(|n| n.contains('*')) { return Err("fields: * is only possible behind stats, timechart, top or rare".into()) }
-                    if *remove { gone.extend(names.iter().cloned()); if let Some(o) = &mut only { o.retain(|x| !names.contains(x)) } } else { only = Some(names.clone()) }
-                    continue;
-                }
-                _ => events = !transforms(c),
-            }
+/// Which fields a command sees, as long as rows are lines.
+#[derive(Default)]
+struct Scope { /** given a value by a command, in order */ new: Vec<String>, gone: Vec<String>, only: Option<Vec<String>>, /** by `table`: `_time` and the like are gone too */ exact: bool }
+impl Scope {
+    fn sees(&self, f: &str) -> bool { !self.gone.iter().any(|x| x == f) && (self.new.iter().any(|x| x == f) || self.only.as_ref().is_none_or(|o| o.iter().any(|x| x == f) || !self.exact && f.starts_with('_'))) }
+    fn define(&mut self, f: &str) {
+        self.gone.retain(|x| x != f);
+        if !self.new.iter().any(|x| x == f) { self.new.push(f.into()) }
+        if let Some(o) = &mut self.only { if !f.starts_with(['_', '\0']) && !o.iter().any(|x| x == f) { o.push(f.into()) } }
+    }
+    fn hide(&mut self, f: &str) { self.new.retain(|x| x != f); if let Some(o) = &mut self.only { o.retain(|x| x != f) } self.gone.push(f.into()) }
+    /// Check what a command reads and note what it changes.
+    fn step(&mut self, c: &Cmd) -> Result<(), String> {
+        let lenient = matches!(c, Cmd::Eval { lenient: true, .. });
+        if let Some(f) = reads(c).iter().find(|f| !lenient && !self.sees(f)) { return Err(format!("`{f}` was removed by an earlier command")) }
+        match c {
+            Cmd::Eval { set, .. } => set.iter().for_each(|x| self.define(&x.0)),
+            Cmd::Rename(l) => for (a, b) in l { if a != b { self.define(b); self.hide(a) } },
+            Cmd::Fields { names, .. } | Cmd::Table(names) if names.iter().any(|n| n.contains('*')) => return Err("* in field names is only possible behind stats, timechart, top or rare".into()),
+            Cmd::Fields { remove: true, names } => names.iter().for_each(|n| self.hide(n)),
+            Cmd::Fields { names, .. } => { self.only = Some(names.clone()); self.new.retain(|x| x.starts_with('_') || names.contains(x)) }
+            Cmd::Table(names) => { let mut v: Vec<String> = vec![]; names.iter().for_each(|n| if !v.contains(n) { v.push(n.clone()) }); self.new.retain(|x| v.contains(x)); self.only = Some(v); self.exact = true }
+            Cmd::Fill(_) => return Err("fillnull: name the fields to fill, as in fillnull value=0 bytes".into()),
+            _ => {}
         }
-        rest.push(c.clone());
+        Ok(())
     }
-    let filter = Expr::And(conds);
-    let time = (prog.from.is_some() || prog.to.is_some() || matches!(rest.first(), Some(Cmd::Timechart { .. }))).then(|| (prog.from.unwrap_or(i64::MIN), prog.to.unwrap_or(i64::MAX)));
-    let first_agg = rest.iter().position(transforms);
-
-    // --- fields that rows have to carry
-    let mut names = Names::default();
-    let time_col = names.of("_time");
-    let x = names.compile(&filter);
-    let pushed = first_agg == Some(0);
-    let shown: Vec<String> = if first_agg.is_some() { vec![] } else {
-        let mut v: Vec<String> = ["_time", "_pos"].iter().map(|x| x.to_string()).collect();
-        v.extend(only.iter().flatten().filter(|x| !x.starts_with('_')).cloned());
+    /// Columns of an answer made of lines.
+    fn shown(&self) -> Vec<String> {
+        if self.exact { return self.only.clone().unwrap() }
+        let own = |v: &[String]| v.iter().filter(|x| !x.starts_with(['_', '\0'])).cloned().collect::<Vec<_>>();
+        let mut v: Vec<String> = vec!["_time".into(), "_pos".into()];
+        v.extend(match &self.only { Some(o) => own(o), None => own(&self.new) });
         v.push("_raw".into());
-        v.retain(|x| !gone.contains(x));
+        v.retain(|x| self.sees(x));
         v
-    };
-    let mut carry: Vec<String> = vec![];
-    if !pushed {
-        let last = first_agg.map_or(rest.len(), |i| i + 1);
-        for f in rest[..last].iter().flat_map(reads).chain(shown.iter().filter(|f| *f != "_raw" && *f != "_pos").cloned()) { if !carry.contains(&f) { carry.push(f) } }
     }
+}
+
+/// `inner`: this is a step of another search.
+fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inner: bool) -> Result<Answer, String> {
+    let mut ans = Answer { damaged: db.damaged(), ..Default::default() };
+    // --- commands that look at one line at a time run inside the cells
+    let (mut names, mut scope) = (Names::default(), Scope::default());
+    let time_col = names.of("_time");
+    let mut filters = vec![names.compile(&prog.filter)];
+    // What the lines must fulfil as they are stored: decides which cells are read.
+    let mut stored = vec![prog.filter.clone()];
+    let mut split = 0;
+    for c in &prog.cmds {
+        if !streams(c) { break }
+        let seen = |n: &str, s: &Scope| s.sees(n);
+        match c {
+            Cmd::Where(e) | Cmd::Search(e) => {
+                filters.push(names.compile(e));
+                let mut same = true;
+                used(e, &mut |f| same &= !names.set.iter().any(|x| x.0 == f));
+                if same { stored.push(e.clone()) }
+            }
+            Cmd::Eval { set, .. } => {
+                let mut new: Vec<&str> = vec![];
+                for (n, e) in set {
+                    let e = e.bind(&mut |f| if seen(f, &scope) || new.contains(&f) { names.of(f) } else { names.add("", E::Null) });
+                    let id = names.add(n, e);
+                    names.assign(n, id);
+                    new.push(n);
+                }
+            }
+            Cmd::Rename(l) => for (a, b) in l { let id = names.of(a); names.assign(b, id) },
+            _ => {}
+        }
+        scope.step(c)?;
+        split += 1;
+    }
+    let rest = &prog.cmds[split..];
+    let filter = Expr::And(stored);
+    let first_agg = rest.iter().position(transforms);
+    let pushed = first_agg == Some(0);
+    let timed = names.of("_time") != time_col;
+    let time = (prog.from.is_some() || prog.to.is_some() || matches!(rest.first(), Some(Cmd::Timechart { .. })) && !timed).then(|| (prog.from.unwrap_or(i64::MIN), prog.to.unwrap_or(i64::MAX)));
+
+    // --- fields that rows have to carry to the commands behind
+    let (mut carry, mut later): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    let mut shown = vec![];
+    let mut need = |f: &str, s: &Scope, later: &[String]| if s.sees(f) && !later.iter().any(|x| x == f) && !carry.iter().any(|x| x == f) { carry.push(f.into()) };
+    for c in &rest[..first_agg.map_or(rest.len(), |i| i + 1)] {
+        reads(c).iter().for_each(|f| need(f, &scope, &later));
+        scope.step(c)?;
+        match c { Cmd::Eval { set, .. } => later.extend(set.iter().map(|x| x.0.clone())), Cmd::Rename(l) => later.extend(l.iter().map(|x| x.1.clone())), _ => {} }
+    }
+    if first_agg.is_none() {
+        shown = scope.shown();
+        shown.iter().filter(|f| *f != "_raw" && *f != "_pos").for_each(|f| need(f, &scope, &later));
+    }
+    if pushed { carry.clear() }
     let carried: Vec<usize> = carry.iter().map(|f| names.of(f)).collect();
-    let time_field = o.defs.time.as_ref().map_or(0, |t| names.of(t));
+    let time_field = o.defs.time.as_ref().map_or(0, |t| names.source(t));
 
     // --- units
     let own: Vec<Option<Arc<Core>>> = db.parts.iter().map(|p| p.as_ref().ok().map(|s| s.core())).collect();
-    let mut job = Job { parts: own, tails: vec![], units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline, o };
+    let mut job = Job { parts: own, tails: vec![], units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline, progress: None, o };
     let (p0, p1) = positions(&filter);
     let needs_pos = names.v.iter().any(|n| n == "_pos") || shown.iter().any(|n| n == "_pos");
     let builtin = o.defs.time.is_none();
@@ -1229,15 +1715,16 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
 
     // --- interval of a timechart that does not name one
     let mut span = None;
-    if let Some(Cmd::Timechart { span: s, .. }) = rest.iter().find(|c| matches!(c, Cmd::Timechart { .. })) {
+    if let Some(i) = prog.cmds.iter().position(|c| matches!(c, Cmd::Timechart { .. })) {
+        let Cmd::Timechart { span: s, .. } = &prog.cmds[i] else { unreachable!() };
         span = *s;
         if span.is_none() {
-            let known = job.units.iter().all(|u| u.times.is_some());
-            let (mut a, mut b) = (prog.from, prog.to);
+            let known = !timed && job.units.iter().all(|u| u.times.is_some());
+            let (mut a, mut b) = if timed { (None, None) } else { (prog.from, prog.to) };
             if a.is_none() || b.is_none() {
                 let (x, y) = if known { (job.units.iter().filter_map(|u| u.times).map(|t| t.0).min(), job.units.iter().filter_map(|u| u.times).map(|t| t.1).max()) } else {
                     let agg = |f, name: &str| Agg { f, field: Some("_time".into()), name: name.into() };
-                    let r = execute(db, &Program { filter: filter.clone(), from: prog.from, to: prog.to, cmds: vec![Cmd::Stats { aggs: vec![agg(Func::Min, "a"), agg(Func::Max, "b")], by: vec![] }] }, o, deadline)?;
+                    let r = execute(db, &Program { filter: prog.filter.clone(), from: prog.from, to: prog.to, cmds: prog.cmds[..i].iter().cloned().chain([Cmd::Stats { aggs: vec![agg(Func::Min, "a"), agg(Func::Max, "b")], by: vec![] }]).collect() }, o, deadline, true)?;
                     let t = |i: usize| if let Some(V::Time(t)) = r.rows.first().map(|r| &r[i]) { Some(*t) } else { None };
                     (t(0), t(1))
                 };
@@ -1253,15 +1740,36 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
     // --- scan
     let agg = if pushed { agg_plan(&rest[0], &mut names, o.tz, span) } else { None };
     // `sort` and `head` in front of everything else limit what has to be kept.
-    let (mut sort, mut limit, mut done) = (vec![], usize::MAX, 0);
+    let (mut sort, mut limit, mut done, mut dedup) = (vec![], usize::MAX, 0, None);
+    let place = |f: &String| carry.iter().position(|c| c == f).unwrap();
+    let range = if timed { (None, None) } else { (prog.from, prog.to) };
     if !pushed {
-        if let Some(Cmd::Sort { n, keys }) = rest.first() { sort = keys.iter().map(|(f, d)| (carry.iter().position(|c| c == f).unwrap(), *d)).collect(); limit = *n; done = 1 }
+        if let Some(Cmd::Sort { n, keys }) = rest.first() { sort = keys.iter().map(|(f, d)| (place(f), *d)).collect(); limit = *n; done = 1 }
+        // Which rows go is only known at the end, so nothing behind can end the scan early.
+        if let Some(Cmd::Dedup { n, fields, empty }) = rest.first() { dedup = Some(Dedup { n: *n, at: fields.iter().map(place).collect(), empty: *empty }); done = 1 } else {
         while let Some(Cmd::Head(n)) = rest.get(done) { limit = limit.min(*n); done += 1 }
         // One row more than may be shown tells whether there are more.
         if done == rest.len() { limit = limit.min(o.max_rows.saturating_add(1)) }
+        }
     }
-    let plan = Plan { names: names.v, defs: o.defs.clone(), time_field, time_col, filter: x, time, agg, sort, limit };
+    let plan = Plan { names: names.v, calc: names.calc, defs: o.defs.clone(), time_field, time_col, filter: filters, time, agg, sort, limit, dedup };
     let all: Vec<usize> = (0..job.units.len()).collect();
+    if matches!(rest.first(), Some(Cmd::Names)) {
+        let (r, bad) = job.run(&all, usize::MAX, || (FxHashSet::<Vec<u8>>::default(), BTreeSet::<String>::new()), |w, (seen, out), u| {
+            let job = w.job;
+            w.frames(&plan, u, &mut |f| {
+                let skel = match &f.src { Src::Group(g) => f.view().skel(*g), Src::Text(l) => &l.skel };
+                if !seen.contains(skel) && job.select(&plan, &job.units[u], f).is_some() { seen.insert(skel.to_vec()); out.extend(plan.defs.resolve(skel).into_iter().map(|x| x.0)) }
+            });
+            0
+        });
+        job.check();
+        if let Some(Err(e)) = job.why.lock().unwrap().take() { return Err(e) }
+        ans.damaged.extend(bad.into_iter().map(|b| b.1));
+        ans.rows = r.into_iter().flat_map(|x| x.1).map(|n| vec![V::Str(n.into_bytes())]).collect();
+        return Ok(ans);
+    }
+    if let (Some(f), false) = (&o.progress, inner) { job.progress = Some((f.clone(), AtomicUsize::new(0))) }
     let mut table;
     if let Some(a) = &plan.agg {
         let (mut r, bad) = job.run(&all, usize::MAX, Groups::default, |w, out, u| {
@@ -1269,7 +1777,17 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
             let unit = &w.job.units[u];
             let job = w.job;
             job.read.fetch_add(1, Relaxed);
-            w.frames(&plan, u, &mut |f| if let Some(s) = job.select(&plan, unit, f) { f.aggregate(a, &s, unit.times, &mut acc) });
+            w.frames(&plan, u, &mut |f| {
+                let Some(mut s) = job.select(&plan, unit, f) else { return };
+                let own = a.span.is_some() && a.time != plan.time_col;
+                if own {
+                    // Lines that a command has left without a time have no interval.
+                    let c = f.col(a.time);
+                    let m = match (&c.d, &c.null) { (D::Ms(_), None) => M::All(1), (D::Ms(_), Some(n)) => M::Rows(n.iter().map(|&n| !n as u8).collect()), _ => M::All(0) };
+                    match narrow(s, f.n, m) { Some(x) => s = x, None => return }
+                }
+                f.aggregate(a, u, &s, unit.times.filter(|_| !own), &mut acc)
+            });
             // Nothing of a damaged cell has been counted up to here.
             acc.shared.into_iter().map(|x| x.1).chain(acc.own).for_each(|c| c.flush(&a.aggs, a.keep_null, out, &job.held));
             0
@@ -1281,12 +1799,23 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
         let mut r = r.into_iter();
         let mut g: Groups = r.next().unwrap_or_default();
         for o in r { for (k, s) in o { match g.get_mut(&k) { Some(t) => t.iter_mut().zip(s).for_each(|(a, b)| a.merge(b)), None => { g.insert(k, s); } } } }
-        table = finish(&rest[0], g, span, o.tz, (prog.from, prog.to))?;
+        table = finish(&rest[0], g, span, o.tz, range)?;
         done = 1;
     } else {
-        let enough = if plan.sort.is_empty() { plan.limit } else { usize::MAX };
-        let (r, bad) = job.run(&all, enough, Vec::<Row>::new, |w, out, u| {
+        let enough = if plan.sort.is_empty() && plan.dedup.is_none() { plan.limit } else { usize::MAX };
+        // Sorted by time with a limit: read the cells with the best times first, and skip those that cannot have better ones.
+        let by_time = match plan.sort.first() { Some(&(i, desc)) if plan.limit < usize::MAX && !timed && builtin && carry[i] == "_time" => Some((i, desc)), _ => None };
+        // As if later were always better.
+        let turn = |desc: bool, t: i64| if desc { t } else { t.saturating_neg() };
+        let best = |u: usize, desc: bool| job.units[u].times.map_or(i64::MAX, |(a, b)| if a > b { i64::MIN } else { turn(desc, if desc { b } else { a }) });
+        let mut all = all;
+        if let Some((_, desc)) = by_time { all.sort_by_key(|&u| std::cmp::Reverse(best(u, desc))) }
+        // The best times so far, the worst of them on top.
+        let top: Mutex<BinaryHeap<std::cmp::Reverse<i64>>> = Mutex::new(BinaryHeap::new());
+        let (r, bad) = job.run(&all, enough, || (Vec::<Row>::new(), 0), |w, (out, last), u| {
             let job = w.job;
+            // Equal times may still be decided by another field or by the order of arrival.
+            if let Some((_, desc)) = by_time { let t = top.lock().unwrap(); if t.len() >= plan.limit && t.peek().is_none_or(|x| best(u, desc) < x.0) { return 0 } }
             job.read.fetch_add(1, Relaxed);
             let mut rows: Vec<Row> = vec![];
             w.frames(&plan, u, &mut |f| {
@@ -1297,45 +1826,71 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
                 if plan.sort.is_empty() { idx.truncate(plan.limit) }
                 let cols: Vec<Rc<Col>> = carried.iter().map(|&c| f.col(c)).collect();
                 let get: Vec<Get> = cols.iter().map(|c| f.get(c)).collect();
+                if let Some(d) = &plan.dedup {
+                    // Most rows repeat a combination that this frame has shown already.
+                    let (mut seen, mut k): (FxHashMap<Vec<u8>, usize>, _) = (Default::default(), vec![]);
+                    idx.retain(|&r| {
+                        k.clear();
+                        for &i in &d.at { match &get[i] { Get::Coded(_, c) => k.extend(c[r as usize].to_le_bytes()), g => g.v(r as usize).key(&mut k) } }
+                        match seen.get_mut(&k) { Some(n) => { *n += 1; *n <= d.n || d.empty && d.at.iter().any(|&i| get[i].v(r as usize).is_null()) } None => { seen.insert(k.clone(), 1); true } }
+                    });
+                }
                 rows.extend(idx.iter().map(|&r| Row { v: get.iter().map(|g| g.v(r as usize)).collect(), at: Some(At { unit: u as u32, group, row: match &f.src { Src::Text(l) => l.nos[r as usize], _ => r }, line: f.line(r as usize) }) }));
             });
             order(&mut rows, &plan);
+            if let Some((i, desc)) = by_time {
+                let mut t = top.lock().unwrap();
+                for r in &rows { if let V::Time(x) = r.v[i] { t.push(std::cmp::Reverse(turn(desc, x))); if t.len() > plan.limit { t.pop(); } } }
+            }
             let n = rows.len();
             let before = out.len();
             out.append(&mut rows);
+            if plan.dedup.is_some() && out.len() > *last * 2 + 4096 { order(out, &plan); *last = out.len() }
             if !plan.sort.is_empty() && plan.limit < usize::MAX && out.len() > plan.limit.saturating_mul(2) + 4096 { order(out, &plan) }
             if out.len() >= before { job.held.fetch_add(out.len() - before, Relaxed); } else { job.held.fetch_sub(before - out.len(), Relaxed); }
             n
         });
         ans.damaged.extend(bad.into_iter().map(|b| b.1));
         job.check();
-        let mut rows: Vec<Row> = r.into_iter().flatten().collect();
+        let mut rows: Vec<Row> = r.into_iter().flat_map(|x| x.0).collect();
         order(&mut rows, &plan);
         table = Table { names: carry, rows, open: false };
     }
     match job.why.lock().unwrap().take() { Some(Err(e)) => return Err(e), Some(Ok(w)) => ans.stopped = Some(w), None => {} }
 
     // --- the remaining commands work on the table
+    let mut raw = !pushed;
     for c in &rest[done..] {
         match c {
-            Cmd::Where(e) => table.keep(e)?,
+            Cmd::Where(e) | Cmd::Search(e) => {
+                if words(e) { return Err("search: behind this point only conditions on fields are possible, as in user=x".into()) }
+                table.keep(e)?
+            }
+            Cmd::Eval { set, lenient } => table.calc(set, *lenient)?,
+            Cmd::Rename(l) => table.rename(l)?,
+            Cmd::Dedup { n, fields, empty } => table.dedup(*n, fields, *empty)?,
+            Cmd::Fill(v) => for r in &mut table.rows { for x in &mut r.v { if x.is_null() { *x = v.clone() } } },
+            Cmd::Fields { .. } | Cmd::Table(_) if raw => {}
             Cmd::Head(n) => table.rows.truncate(*n),
             Cmd::Sort { n, keys } => table.sort(keys, *n)?,
-            Cmd::Fields { remove, names } => {
-                let hit = |c: &str| names.iter().any(|p| { let mut g = vec![]; for (i, x) in p.split('*').enumerate() { if i > 0 { g.push(G::Any) } if !x.is_empty() { g.push(G::Lit(x.into())) } } Glob(g).matches(c.as_bytes()) });
-                let mut at: Vec<usize> = (0..table.names.len()).filter(|&i| if *remove { !hit(&table.names[i]) } else { hit(&table.names[i]) || table.names[i] == "_time" }).collect();
+            Cmd::Fields { .. } | Cmd::Table(_) => {
+                let (remove, names, exact) = match c { Cmd::Fields { remove, names } => (remove, names, false), Cmd::Table(names) => (&false, names, true), _ => unreachable!() };
+                let hit = |c: &str| names.iter().any(|p| { let mut g = vec![]; for (i, x) in p.split('*').enumerate() { if i > 0 { g.push(G::Any) } if !x.is_empty() { g.push(G::Lit(x.into())) } } Glob::new(g).matches(c.as_bytes()) });
+                let mut at: Vec<usize> = (0..table.names.len()).filter(|&i| if *remove { !hit(&table.names[i]) } else { hit(&table.names[i]) || !exact && table.names[i] == "_time" }).collect();
                 if !remove {
                     for n in names.iter().filter(|n| !n.contains('*')) { table.find(n)?; }
-                    at.sort_by_key(|&i| names.iter().position(|n| *n == table.names[i]).map_or((table.names[i] != "_time") as usize * names.len(), |p| p + 1));
+                    at.sort_by_key(|&i| names.iter().position(|n| *n == table.names[i]).map_or((exact || table.names[i] != "_time") as usize * names.len(), |p| p + 1));
                 }
-                table.names = at.iter().map(|&i| table.names[i].clone()).collect();
-                table.rows.iter_mut().for_each(|r| r.v = at.iter().map(|&i| r.v[i].clone()).collect());
+                table.pick(&at);
             }
             c => {
+                let all;
+                let c = if let Cmd::Summary { n, fields: None } = c { all = Cmd::Summary { n: *n, fields: Some(table.names.iter().filter(|f| !f.starts_with('_')).cloned().collect()) }; &all } else { c };
                 let mut n = Names::default();
                 let a = agg_plan(c, &mut n, o.tz, span).unwrap();
                 let g = table.group(&a, &n.v)?;
-                table = finish(c, g, span, o.tz, (prog.from, prog.to))?;
+                table = finish(c, g, span, o.tz, range)?;
+                raw = false;
             }
         }
     }
@@ -1352,6 +1907,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
 fn order(rows: &mut Vec<Row>, p: &Plan) {
     let at = |r: &Row| r.at.map(|a| (a.unit, a.line));
     rows.sort_unstable_by_key(at);
+    if let Some(d) = &p.dedup { dedup(rows, d) }
     if !p.sort.is_empty() { sort_rows(rows, &p.sort) }
     rows.truncate(p.limit);
 }
@@ -1362,7 +1918,7 @@ fn present(job: &Job, t: &mut Table, shown: Vec<String>) -> Vec<String> {
     if pos || raw { for (i, r) in t.rows.iter().enumerate() { let a = r.at.unwrap(); by.entry(a.unit as usize).or_default().push((i, a)) } }
     let units: Vec<usize> = by.keys().copied().collect();
     // The rows were found already: finish them even if the time is up.
-    let quiet = Job { parts: job.parts.clone(), tails: job.tails.clone(), units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline: None, o: job.o };
+    let quiet = Job { parts: job.parts.clone(), tails: job.tails.clone(), units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline: None, progress: None, o: job.o };
     let (r, bad) = quiet.run(&units, usize::MAX, Vec::<(usize, V, V)>::new, |w, out, u| {
         let rows = &by[&u];
         let unit = &job.units[u];
@@ -1415,10 +1971,11 @@ fn json_str(o: &mut String, b: &[u8]) {
     o.push('"');
 }
 impl Answer {
-    /// "time", "number" or "string", by the values in the column.
+    /// "time", "number", "list" or "string", by the values in the column.
     fn kind(&self, c: usize) -> &'static str {
         if matches!(&self.columns[c][..], "_time") { return "time" }
         let mut v = self.rows.iter().map(|r| &r[c]).filter(|v| !v.is_null()).peekable();
+        if v.peek().is_some() && v.clone().all(|v| matches!(v, V::List(_))) { return "list" }
         if v.peek().is_some() && v.all(|v| matches!(v, V::Num(_))) || self.columns[c] == "_pos" { "number" } else { "string" }
     }
     /// One JSON object. Bytes that are not UTF-8 are replaced by U+FFFD.
@@ -1430,7 +1987,7 @@ impl Answer {
             o.push_str(if i > 0 { ",\n[" } else { "\n[" });
             for (j, v) in r.iter().enumerate() {
                 if j > 0 { o.push(',') }
-                match v { V::Null => o.push_str("null"), V::Num(n) => o.push_str(&n.to_string()), v => json_str(&mut o, &v.text()) }
+                match v { V::Null => o.push_str("null"), V::Num(n) => o.push_str(&n.to_string()), V::List(l) => { o.push('['); for (k, x) in l.iter().enumerate() { if k > 0 { o.push(',') } json_str(&mut o, x) } o.push(']') } v => json_str(&mut o, &v.text()) }
             }
             o.push(']');
         }
