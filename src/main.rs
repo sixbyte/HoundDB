@@ -20,14 +20,38 @@ fn bench<T>(dir: &str, f: impl Fn(&Db) -> T) -> (T, String) {
 /// A partial answer is still printed, but the exit code and stderr say so.
 fn report(bad: &[String]) { if !bad.is_empty() { bad.iter().for_each(|b| eprintln!("DAMAGED: {b}")); std::process::exit(2) } }
 
+/// Options that say what `serve` and `expire` may remove, taken out of the arguments. The other options are returned.
+fn keep(a: &mut Vec<String>) -> (Keep, Vec<(String, Option<f64>)>) {
+    let (mut k, mut rest, mut i) = (Keep::default(), vec![], 0);
+    while i < a.len() {
+        if !a[i].starts_with("--") { i += 1; continue }
+        let o = a.remove(i);
+        if o == "--dry-run" { rest.push((o, None)); continue }
+        if i == a.len() { die(format!("{o} needs a value")) }
+        let v = a.remove(i);
+        let n = || v.parse::<f64>().ok().filter(|x| *x > 0.0 && x.is_finite()).unwrap_or_else(|| die(format!("{o}: bad number: {v}")));
+        match &o[..] {
+            "--keep-days" => k.age = Some(Duration::try_from_secs_f64(n() * 86400.0).unwrap_or_else(|_| die(format!("{o}: bad number: {v}")))),
+            "--max-gb" => k.bytes = Some((n() * 1e9) as u64),
+            "--guard" => k.guard = Some(v.into()),
+            "--min-free-gb" => { let x = n(); rest.push((o, Some(x))) }
+            _ => die(format!("unknown option {o}")),
+        }
+    }
+    (k, rest)
+}
+
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
+    let mut a: Vec<String> = std::env::args().collect();
+    let (keep, opts) = if matches!(a.get(1).map(|s| &s[..]), Some("serve" | "expire")) { keep(&mut a) } else { Default::default() };
     let num = |i: usize, d: f64| a.get(i).map_or(d, |x| x.parse().unwrap_or_else(|_| die(format!("bad number: {x}"))));
     match (a.get(1).map(|s| s.as_str()), a.len()) {
         (Some("ingest"), 4..) => { Writer::open(Path::new(&a[3]), (num(4, 16.0) * 1048576.0) as usize).and_then(|mut w| { if a.len() > 5 { w.threads = num(5, 1.0) as usize } w.ingest(Path::new(&a[2])) }).unwrap_or_else(|e| die(e)); }
         (Some("serve"), 4..) => {
             let l = std::net::TcpListener::bind(&a[3]).unwrap_or_else(|e| die(e));
-            let cfg = server::Cfg { part: (num(4, 128.0) * 1048576.0) as u64, cell: (num(5, 16.0) * 1048576.0) as usize, age: Duration::from_secs_f64(num(6, 60.0)), fan: num(7, 8.0) as usize };
+            let cfg = server::Cfg { part: (num(4, 128.0) * 1048576.0) as u64, cell: (num(5, 16.0) * 1048576.0) as usize, age: Duration::from_secs_f64(num(6, 60.0)), fan: num(7, 8.0) as usize, keep, min_free: opts.iter().find_map(|o| o.1).map_or(0, |x| (x * 1e9) as u64) };
+            if opts.iter().any(|o| o.0 == "--dry-run") { die("--dry-run is for expire") }
+            if cfg.keep.guard.is_some() && !cfg.keep.any() { die("--guard needs --keep-days or --max-gb") }
             server::serve(Path::new(&a[2]), l, cfg, Arc::new(AtomicBool::new(false))).unwrap_or_else(|e| die(e));
         }
         (Some("send"), 5..) => {
@@ -129,12 +153,22 @@ fn main() {
             fixed.iter().for_each(|f| println!("repaired {f}"));
             report(&bad);
         }
+        (Some("expire"), 3) => {
+            if !keep.any() { die("say what to keep: --keep-days or --max-gb") }
+            if opts.iter().any(|o| o.0 == "--min-free-gb") { die("--min-free-gb is for serve") }
+            let dir = Path::new(&a[2]);
+            // Opening for writing would create a store.
+            if Manifest::load(dir).unwrap_or_else(|e| die(e)).is_none() { die("not a store") }
+            let dry = !opts.is_empty();
+            let x = Writer::open(dir, 16 << 20).and_then(|mut w| w.expire(&keep, now_ms(), dry)).unwrap_or_else(|e| die(e));
+            println!("{}: parts={} rows={} raw={} stored={} start={}", if dry { "would remove" } else { "removed" }, x.parts, x.rows, x.raw, x.stored, x.start);
+        }
         (Some("merge"), 3..) => {
             let mut w = Writer::open(Path::new(&a[2]), 16 << 20).unwrap_or_else(|e| die(e));
             let fan = num(3, 8.0) as usize;
             let (t, from, mut runs) = (Instant::now(), w.man.parts.len(), 0);
             if fan < 2 { die("fan must be at least 2") }
-            while let Some(src) = w.merge_plan(fan) {
+            while let Some(src) = w.merge_plan(fan, &Keep::default()) {
                 let r = merge_parts(&w.dir, &src, &w.merge_name());
                 if let Err(e) = &r { eprintln!("merge skipped: {e}") }
                 w.install(&src, r.ok());
@@ -144,12 +178,15 @@ fn main() {
         }
         (Some("info"), 3..) => {
             let m = Manifest::load(Path::new(&a[2])).unwrap_or_else(|e| die(e)).unwrap_or_else(|| die("not a store"));
-            println!("generation={} parts={} rows={} raw={} stored={} next_wal={} clients={:?}", m.gen, m.parts.len(), m.parts.iter().map(|p| p.rows).sum::<u64>(), m.parts.iter().map(|p| p.raw).sum::<u64>(), m.parts.iter().flat_map(|p| &p.files).map(|f| f.1).sum::<u64>(), m.next_wal, m.clients);
+            println!("generation={} start={} parts={} rows={} raw={} stored={} next_wal={} clients={:?}", m.gen, m.start, m.parts.len(), m.parts.iter().map(|p| p.rows).sum::<u64>(), m.parts.iter().map(|p| p.raw).sum::<u64>(), m.parts.iter().flat_map(|p| &p.files).map(|f| f.1).sum::<u64>(), m.next_wal, m.clients);
         }
         _ => die("usage:
   ingest <log> <store> [cell_mb] [threads]               append a file as one atomic part (2 threads by default)
   serve  <store> <addr> [part_mb] [cell_mb] [max_age_s] [merge_fan]
-                                                         receive batches with durable acknowledgements
+         [--keep-days n] [--max-gb n] [--guard file] [--min-free-gb n]
+                                                         receive batches with durable acknowledgements, remove old parts
+  expire <store> [--keep-days n] [--max-gb n] [--guard file] [--dry-run]
+                                                         remove old parts now
   send   <addr> <client_id> <log> [batch_kb] [window]
   feed   <store> <addr>                                  offer all durable lines, in order, to other programs
   tail   <addr> [position|end] [store_id]                print a feed from a position on and keep following it

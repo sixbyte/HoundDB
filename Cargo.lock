@@ -89,6 +89,7 @@ dependencies = [
 name = "hounddb"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "memchr",
  "rustc-hash",
  "sha2",

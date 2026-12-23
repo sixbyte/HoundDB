@@ -13,7 +13,7 @@ hounddb tail 127.0.0.1:7001 [position|end] [id]  # simple reader: lines on stdou
 
 - A store is one stream of lines in **arrival order**, the same bytes that `dump` prints. It is not sorted by event time.
 - A **position** is a byte offset in that stream (u64). The first line is at 0. The next position is the position of a chunk plus its length.
-- Positions survive sealing, merging, restarts and `scrub`. HoundDB never deletes logs, so a position does not expire.
+- Positions survive sealing, merging, restarts and `scrub`. If `serve` or `expire` removes old logs, the stream starts later, but the positions of all other lines stay the same.
 - The **store id** (8 bytes) says which store a position belongs to. Always keep the two together.
 - Only **durable** data is sent: what a reader has seen is still there, at the same position, after a power loss.
 - What was handed out is **searchable**: a `find` or `count` that starts after a line arrived sees that line, also while logs are being sealed or parts merged.
@@ -59,6 +59,7 @@ If nothing arrives for 30 seconds, treat the connection as lost.
 | 4 | Position is behind the end of the store | The store was replaced by an older copy; ask the operator |
 | 5 | Stored data is damaged | See below |
 | 6 | Too many readers | Try again later |
+| 7 | The position is older than what the store keeps | Connect with `next`, the first readable position, and record that lines are missing |
 
 **Damage** never causes a silent gap. The feed stops in front of it. Repair with `scrub <store> <replica>` and connect again with the same position.
 To accept the gap instead, connect with `next`, the first readable position behind it, and record that lines are missing. `next` is 0 if it is not known.
@@ -99,7 +100,7 @@ hounddb tail 127.0.0.1:7001 [位置|end] [ID]       # 簡易な読み手。行�
 
 - ストア全体を、**到着順**に並んだ1本の行の列とみなします。中身は `dump` の出力と同じバイト列です。イベント時刻の順ではありません。
 - **位置**は、その列の先頭からのバイト数です（u64）。最初の行は0です。次の位置は「受け取った塊の位置＋長さ」です。
-- パート化、統合、再起動、`scrub` をしても位置は変わりません。HoundDBはログを消さないため、位置に期限はありません。
+- パート化、統合、再起動、`scrub` をしても位置は変わりません。`serve` や `expire` が古いログを消すと列の先頭は後ろにずれますが、残った行の位置は変わりません。
 - **ストアID**（8バイト）は、その位置がどのストアのものかを示します。必ず位置と一緒に保存してください。
 - **ディスクに確定したデータだけ**を渡します。一度渡した行は、停電の後も同じ位置に残っています。
 - 渡した行は、その時点で必ず**検索にも出ます**。行を受け取った後に始めた `find` と `count` には、パート化や統合の最中でもその行が含まれます。
@@ -145,6 +146,7 @@ DATAは約1MiBです。1行がそれより長い場合は、その1行だけを�
 | 4 | ストアの終わりより先の位置 | 古い複製に差し替わっている。運用者に確認する |
 | 5 | 保存データの破損 | 下記 |
 | 6 | 読み手が多すぎる | 時間をおいて再接続する |
+| 7 | 位置が、保存している範囲より古い | `next`（読める先頭の位置）で接続し直し、欠けた行があることを記録する |
 
 **破損**があっても、黙って飛ばすことはありません。その手前で止まります。`scrub <store> <replica>` で修復し、同じ位置で接続し直してください。
 欠落を受け入れて進む場合は、破損の後で最初に読める位置 `next` で接続し、欠落があったことを記録してください。`next` が0なら、読める位置は不明です。

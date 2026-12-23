@@ -1,8 +1,8 @@
 //! Ordered, resumable feed of everything the store has made durable. Protocol: docs/feed.md.
 //!
 //! The store is one stream of lines in arrival order, the same bytes that `dump` prints. A position is a
-//! byte offset in that stream. Sealing and merging change files but never the stream, so a position
-//! stays valid for the life of the store and the server keeps no state about its readers.
+//! byte offset in that stream. Sealing and merging change files but never the stream, and removing old parts
+//! only moves its beginning, so a position never changes its meaning and the server keeps no state about its readers.
 //!
 //! The feed only reads the store directory. It runs as its own process, so a slow or broken reader
 //! cannot hold up receiving.
@@ -26,6 +26,8 @@ pub const NOT_A_LINE: u64 = 3;
 pub const AHEAD: u64 = 4;
 pub const DAMAGED: u64 = 5;
 pub const BUSY: u64 = 6;
+/// The position is older than what the store keeps; `next` is the first position that can be read.
+pub const EXPIRED: u64 = 7;
 
 /// A frame carries about this much, more only if a single line is longer.
 const CHUNK: usize = 1 << 20;
@@ -35,7 +37,7 @@ const READERS: usize = 16;
 const POLL: Duration = Duration::from_millis(10);
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
-/// Why the feed cannot continue at `at`. `next`: the first position behind damaged data, 0 if unknown.
+/// Why the feed cannot continue at `at`. `next`: the first position behind damaged or removed data, 0 if unknown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stop { pub code: u64, pub at: u64, pub next: u64, pub msg: String }
 
@@ -69,7 +71,7 @@ impl Reader {
         r.reload()?;
         r.store = store_id(&r.man);
         if from == END {
-            r.pos = r.man.parts.iter().map(|p| p.stream_len()).sum();
+            r.pos = r.man.end();
             while r.next(CHUNK)?.is_some() {}
         }
         Ok(r)
@@ -110,7 +112,8 @@ impl Reader {
             }
             if self.sealed.as_ref().is_some_and(|p| self.pos < p.end) { self.read_cell()?; return Ok(true) }
             self.sealed = None;
-            let mut start = 0;
+            if self.pos < self.man.start { return self.stop(EXPIRED, self.man.start, format!("removed: the store now starts at {}", self.man.start)) }
+            let mut start = self.man.start;
             let part = self.man.parts.iter().find(|p| { start += p.stream_len(); self.pos < start });
             if let Some(p) = part {
                 match guard(|| Store::open(&self.dir.join(&p.name), &p.files)) {

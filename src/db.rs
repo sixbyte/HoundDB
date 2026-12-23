@@ -1,16 +1,20 @@
 //! A store directory: immutable parts, the receive log, and the manifest that defines what exists.
 use crate::{codec::*, disk::{self, guard, F}, store::{self, Built, Store}, wal};
-use std::{collections::BTreeMap, fs::File, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, fs::File, io::{Read, Write}, path::{Path, PathBuf}, time::Duration};
 use xxhash_rust::xxh3::xxh3_64;
 
+/// Version 3 is written once old parts have been removed: builds that do not know `start` would give wrong positions.
 const FORMAT: u64 = 2;
+const FORMAT_START: u64 = 3;
 const MAGIC: &[u8; 4] = b"RSM1";
 type FileRef = (String, u64, [u8; 32]);
 #[derive(Clone, Default)]
-pub struct Part { pub name: String, pub raw: u64, pub rows: u64, pub open_end: bool, pub files: Vec<FileRef>, skip_merge: bool }
+pub struct Part { pub name: String, pub raw: u64, pub rows: u64, pub open_end: bool, pub files: Vec<FileRef>, /** When its newest data arrived, milliseconds since 1970; 0 = unknown. */ pub added: u64, skip_merge: bool }
 impl Part {
     /// Length in the log stream, where a missing final newline is always filled in.
     pub fn stream_len(&self) -> u64 { self.raw + self.open_end as u64 }
+    /// Bytes on disk.
+    pub fn stored(&self) -> u64 { self.files.iter().map(|f| f.1).sum() }
 }
 #[derive(Clone, Default)]
 pub struct Manifest {
@@ -23,6 +27,8 @@ pub struct Manifest {
     /// Highest batch per client contained in `parts`; used to discard resent batches.
     pub clients: BTreeMap<u64, u64>,
     pub parts: Vec<Part>,
+    /// Stream position of the first part. Everything before it was removed by `expire`.
+    pub start: u64,
 }
 fn put_ref(o: &mut Vec<u8>, f: &FileRef) { put_bytes(o, f.0.as_bytes()); put_var(o, f.1); o.extend_from_slice(&f.2) }
 fn get_ref(b: &[u8], p: &mut usize) -> FileRef {
@@ -33,7 +39,7 @@ fn get_ref(b: &[u8], p: &mut usize) -> FileRef {
 impl Manifest {
     fn encode(&self) -> Vec<u8> {
         let mut o = MAGIC.to_vec();
-        [FORMAT, self.gen, self.seed, self.next_wal, self.receiving as u64, self.clients.len() as u64].iter().for_each(|&x| put_var(&mut o, x));
+        [if self.start > 0 { FORMAT_START } else { FORMAT }, self.gen, self.seed, self.next_wal, self.receiving as u64, self.clients.len() as u64].iter().for_each(|&x| put_var(&mut o, x));
         for (c, s) in &self.clients { put_var(&mut o, *c); put_var(&mut o, *s) }
         o.push(0); // reserved: earlier builds stored a reference to correlation state here
         put_var(&mut o, self.parts.len() as u64);
@@ -41,6 +47,9 @@ impl Manifest {
             put_bytes(&mut o, p.name.as_bytes()); put_var(&mut o, p.raw); put_var(&mut o, p.rows); o.push(p.open_end as u8); put_var(&mut o, p.files.len() as u64);
             p.files.iter().for_each(|f| put_ref(&mut o, f));
         }
+        // Builds that do not know these fields stop reading here.
+        put_var(&mut o, self.start);
+        self.parts.iter().for_each(|p| put_var(&mut o, p.added));
         let h = xxh3_64(&o);
         o.extend_from_slice(&h.to_le_bytes());
         o
@@ -49,19 +58,23 @@ impl Manifest {
         if b.len() < 12 || b[b.len() - 8..] != xxh3_64(&b[..b.len() - 8]).to_le_bytes() || &b[..4] != MAGIC { return Err("checksum mismatch".into()) }
         let p = &mut 4;
         let v = get_var(b, p);
-        if v != FORMAT { return Err(format!("format version {v} is not supported (this build reads {FORMAT})")) }
+        if v != FORMAT && v != FORMAT_START { return Err(format!("format version {v} is not supported (this build reads {FORMAT} and {FORMAT_START})")) }
         let (gen, seed, next_wal) = (get_var(b, p), get_var(b, p), get_var(b, p));
         let receiving = get_var(b, p) == 1;
         let clients = (0..get_var(b, p)).map(|_| (get_var(b, p), get_var(b, p))).collect();
         *p += 1;
         if b[*p - 1] == 1 { get_ref(b, p); }
-        let parts = (0..get_var(b, p)).map(|_| {
+        let mut parts: Vec<Part> = (0..get_var(b, p)).map(|_| {
             let (name, raw, rows) = (String::from_utf8(get_bytes(b, p).to_vec()).unwrap(), get_var(b, p), get_var(b, p));
             *p += 1;
-            Part { name, raw, rows, open_end: b[*p - 1] == 1, skip_merge: false, files: (0..get_var(b, p)).map(|_| get_ref(b, p)).collect() }
+            Part { name, raw, rows, open_end: b[*p - 1] == 1, added: 0, skip_merge: false, files: (0..get_var(b, p)).map(|_| get_ref(b, p)).collect() }
         }).collect();
-        Ok(Manifest { gen, seed, next_wal, receiving, clients, parts })
+        let mut start = 0;
+        if *p < b.len() - 8 { start = get_var(b, p); parts.iter_mut().for_each(|x| x.added = get_var(b, p)); }
+        Ok(Manifest { gen, seed, next_wal, receiving, clients, parts, start })
     }
+    /// Stream position behind the last part.
+    pub fn end(&self) -> u64 { self.start + self.parts.iter().map(|p| p.stream_len()).sum::<u64>() }
     /// The newest generation counts. It is written twice; if both copies are damaged we stop
     /// rather than fall back to an older generation and silently lose data.
     pub fn load(dir: &Path) -> Result<Option<Manifest>, String> {
@@ -97,6 +110,34 @@ pub fn wals(dir: &Path) -> Vec<u64> {
 /// Up to four: every thread holds one cell in memory.
 pub fn threads() -> usize { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) }
 
+/// What to remove, oldest parts first. Nothing by default.
+#[derive(Clone, Default, Debug)]
+pub struct Keep {
+    /// Remove a part when its newest data arrived longer ago than this.
+    pub age: Option<Duration>,
+    /// Remove parts until the store, receive logs included, is not larger than this.
+    pub bytes: Option<u64>,
+    /// A file that names the first stream position still needed: a plain number, or JSON with `keep_from`.
+    /// Nothing from there on is removed, and nothing at all while the file cannot be read.
+    pub guard: Option<PathBuf>,
+}
+impl Keep {
+    pub fn any(&self) -> bool { self.age.is_some() || self.bytes.is_some() }
+    fn limit(&self) -> Result<u64, String> {
+        let Some(g) = &self.guard else { return Ok(u64::MAX) };
+        let t = std::fs::read_to_string(g).map_err(|e| format!("{}: {e}", g.display()))?;
+        let v = match t.find("\"keep_from\"") { Some(i) => t[i + 11..].trim_start().strip_prefix(':').unwrap_or("").trim_start(), None => t.trim() };
+        let n = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+        // A plain number must be the whole file; in JSON, a fraction or an exponent would be a mistake.
+        let clean = v[n..].is_empty() || t.contains("\"keep_from\"") && v[n..].starts_with([',', '}', ' ', '\n', '\r', '\t']);
+        v[..n].parse().ok().filter(|_| clean).ok_or(format!("{}: no position in it", g.display()))
+    }
+}
+/// What `expire` removed.
+#[derive(Clone, Default, Debug)]
+pub struct Expired { pub parts: usize, pub rows: u64, pub raw: u64, pub stored: u64, /** the first position that can still be read */ pub start: u64 }
+pub fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
+
 pub struct Writer { pub dir: PathBuf, pub man: Manifest, cell: usize, /** For encoding cells. Each one needs about 25 to 35 MB; two is the default. */ pub threads: usize, _lock: File }
 impl Writer {
     /// Take the writer lock and remove whatever an interrupted run left behind.
@@ -119,6 +160,8 @@ impl Writer {
         // If the last run was killed, its final rename may be visible but not yet durable.
         // Make it durable before deleting anything it replaced.
         disk::sync_dir(dir);
+        // Parts of older builds have no arrival time. Counting from now on keeps them longer, never shorter.
+        w.man.parts.iter_mut().filter(|p| p.added == 0).for_each(|p| p.added = now_ms());
         w.clean(true);
         Ok(w)
     }
@@ -149,7 +192,7 @@ impl Writer {
     fn add(&mut self, input: impl Read, verbose: bool) -> Built {
         let name = format!("part-{:016x}", self.man.gen + 1);
         let b = store::build(input, &self.dir.join(&name), self.cell, self.man.seed, self.threads, verbose);
-        self.man.parts.push(Part { name, raw: b.raw, rows: b.rows, open_end: b.open_end, skip_merge: false, files: b.files.clone() });
+        self.man.parts.push(Part { name, raw: b.raw, rows: b.rows, open_end: b.open_end, added: now_ms(), skip_merge: false, files: b.files.clone() });
         b
     }
     /// Record that the receive log exists. Must be called after the log was created and synced.
@@ -157,13 +200,17 @@ impl Writer {
     /// The smallest run of adjacent parts worth joining: at least `fan` of them, together at least
     /// `fan`/2 times the largest, so that big parts are not rewritten for a few small ones.
     /// Order matters for the feed and for `dump`, so only neighbours are joined.
-    pub fn merge_plan(&self, fan: usize) -> Option<Vec<Part>> {
+    /// Parts are removed whole. So that removal stays gradual, `keep` limits a joined part to a tenth of the
+    /// size and of the time to keep.
+    pub fn merge_plan(&self, fan: usize, keep: &Keep) -> Option<Vec<Part>> {
+        let (most, span) = (keep.bytes.map_or(u64::MAX, |b| b / 10), keep.age.map_or(u64::MAX, |a| a.as_millis() as u64 / 10));
         let ps = &self.man.parts;
         let mut best: Option<(u64, usize, usize)> = None;
         for a in 0..ps.len() {
-            let (mut sum, mut max) = (0u64, 0u64);
+            let (mut sum, mut max, mut stored) = (0u64, 0u64, 0u64);
             for b in a..ps.len().min(a + fan * 2) {
-                if ps[b].skip_merge { break }
+                stored += ps[b].stored();
+                if ps[b].skip_merge || stored > most || ps[b].added.saturating_sub(ps[a].added) > span { break }
                 sum += ps[b].raw;
                 max = max.max(ps[b].raw);
                 if b + 1 - a >= fan && sum >= max.saturating_mul(fan as u64) / 2 && best.is_none_or(|x| sum < x.0) { best = Some((sum, a, b + 1)) }
@@ -181,10 +228,42 @@ impl Writer {
                 disk::sync_dir(&self.dir);
                 self.commit();
                 self.clean(false);
+                self.drop_merged(src);
             }
             // Leave damaged neighbours alone until the next start.
             None => self.man.parts[at..at + src.len()].iter_mut().for_each(|p| p.skip_merge = true),
         }
+    }
+    /// `clean` leaves `merge-` directories alone, because one may be under construction.
+    fn drop_merged(&self, old: &[Part]) {
+        for p in old.iter().filter(|p| p.name.starts_with("merge-") && self.dir.join(&p.name).exists()) { disk::remove(&self.dir.join(&p.name)) }
+    }
+    /// Bytes on disk: parts and receive logs.
+    pub fn stored(&self) -> u64 {
+        self.man.parts.iter().map(|p| p.stored()).sum::<u64>() + wals(&self.dir).iter().filter_map(|&n| std::fs::metadata(self.dir.join(wal::name(n))).ok()).map(|m| m.len()).sum::<u64>()
+    }
+    /// Remove the oldest parts that `keep` no longer covers. Positions do not change: the stream just starts later.
+    /// The new start becomes visible, and durable, before any file is deleted. Must not run while the parts are merged.
+    pub fn expire(&mut self, keep: &Keep, now: u64, dry: bool) -> Result<Expired, String> {
+        let (mut out, mut left) = (Expired { start: self.man.start, ..Default::default() }, self.stored());
+        if !keep.any() { return Ok(out) }
+        let mut limit = None;
+        for p in &self.man.parts {
+            let old = keep.age.is_some_and(|a| now.saturating_sub(p.added) as u128 > a.as_millis());
+            if !old && keep.bytes.is_none_or(|b| left <= b) { break }
+            let end = out.start + p.stream_len();
+            if end > match limit { Some(x) => x, None => *limit.insert(keep.limit()?) } { break }
+            left = left.saturating_sub(p.stored());
+            out = Expired { parts: out.parts + 1, rows: out.rows + p.rows, raw: out.raw + p.raw, stored: out.stored + p.stored(), start: end };
+        }
+        if out.parts > 0 && !dry {
+            let old: Vec<Part> = self.man.parts.drain(..out.parts).collect();
+            self.man.start = out.start;
+            self.commit();
+            self.clean(false);
+            self.drop_merged(&old);
+        }
+        Ok(out)
     }
     pub fn merge_name(&self) -> String { format!("merge-{:016x}", self.man.gen + 1) }
     /// Append a whole file as one part, atomically. Batches that were received earlier are sealed first:
@@ -249,7 +328,7 @@ impl Writer {
 pub fn merge_parts(dir: &Path, src: &[Part], name: &str) -> Result<Part, String> {
     let open: Vec<Store> = src.iter().map(|p| guard(|| Store::open(&dir.join(&p.name), &p.files))).collect::<Result<_, _>>()?;
     let b = store::merge(&open, &dir.join(name)).inspect_err(|_| if dir.join(name).exists() { disk::remove(&dir.join(name)) })?;
-    Ok(Part { name: name.into(), raw: src.iter().map(|p| p.raw).sum(), rows: src.iter().map(|p| p.rows).sum(), open_end: src[src.len() - 1].open_end, files: b.files, skip_merge: false })
+    Ok(Part { name: name.into(), raw: src.iter().map(|p| p.raw).sum(), rows: src.iter().map(|p| p.rows).sum(), open_end: src[src.len() - 1].open_end, files: b.files, added: src.iter().map(|p| p.added).max().unwrap_or(0), skip_merge: false })
 }
 
 pub const UNFINISHED: &str = "unfinished tail";
@@ -264,7 +343,7 @@ impl Db {
             let parts: Vec<_> = man.parts.iter().map(|p| guard(|| Store::open(&dir.join(&p.name), &p.files))).collect();
             let (mut tail, mut tail_at, mut tail_bad) = (vec![], vec![], vec![]);
             // Position in the stream; unknown behind a log that is missing or damaged.
-            let mut at = Some(man.parts.iter().map(|p| p.stream_len()).sum::<u64>());
+            let mut at = Some(man.end());
             let v: Vec<u64> = wals(dir).into_iter().filter(|&n| n >= man.next_wal).collect();
             if v.is_empty() && man.receiving { tail_bad.push(format!("{} is missing", wal::name(man.next_wal))) }
             for (i, &n) in v.iter().enumerate() {
