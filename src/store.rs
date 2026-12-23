@@ -791,12 +791,27 @@ impl Store {
 
     /// Lines that hold `q` between delimiters, plus the number of candidate cells and any damage.
     pub fn find(&self, q: &Query) -> (Vec<Vec<u8>>, usize, Vec<String>) {
-        let (mut out, mut bad) = (vec![], vec![]);
-        let cand = self.candidates(&q.parts());
-        for &ci in &cand {
-            if let Err(e) = guard(|| self.find_cell(ci, q, &mut out)) { bad.push(format!("cell {ci} of {e}")) }
+        let mut out = vec![];
+        let (n, bad) = self.find_from(q, 0, |l| out.extend(l));
+        (out, n, bad)
+    }
+    /// The same, handing out the lines of one cell at a time, so that a common text does not need memory for
+    /// every line that contains it. Cells that end at or before offset `from` of this part are skipped.
+    /// Returns the number of cells opened, and what was damaged.
+    pub fn find_from(&self, q: &Query, from: u64, mut each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) {
+        let mut cand = self.candidates(&q.parts());
+        // Parts written by older versions do not record cell sizes. Then there is nothing to skip by.
+        if from > 0 {
+            let mut at = 0;
+            let skip = (0..self.cell_count()).take_while(|&i| self.cell_raw(i).is_some_and(|n| { at += n; at <= from })).count();
+            cand.retain(|&ci| ci >= skip);
         }
-        (out, cand.len(), bad)
+        let mut bad = vec![];
+        for &ci in &cand {
+            let mut out = vec![];
+            match guard(|| self.find_cell(ci, q, &mut out)) { Ok(()) => each(out), Err(e) => bad.push(format!("cell {ci} of {e}")) }
+        }
+        (cand.len(), bad)
     }
     /// Matching lines of one cell, in the order in which they arrived.
     fn find_cell(&self, ci: usize, q: &Query, out: &mut Vec<Vec<u8>>) {
