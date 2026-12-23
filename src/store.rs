@@ -1213,6 +1213,8 @@ impl Query {
         Query { text: t.to_vec(), needle: Needle::new(best), whole }
     }
     pub fn is_empty(&self) -> bool { self.needle.text.is_empty() }
+    /// The piece that is looked for in the columns.
+    pub fn best(&self) -> &[u8] { &self.needle.text }
     pub fn parts(&self) -> Vec<&[u8]> { if self.whole { vec![&self.text] } else { pieces(&self.text).collect() } }
     fn confirm(&self, l: &[u8]) -> bool { self.whole || holds(l, &self.text) }
     /// The same test for a line that is not in a cell.

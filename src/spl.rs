@@ -1,5 +1,5 @@
 //! The search language: a subset of SPL with the same names and meaning. See `docs/search.md`.
-use crate::{codec::parse_int, fields::{parse_when, zone_offset}, lexer::is_delim, store::Query};
+use crate::{codec::parse_int, eval::{self, Net, Span, E, F}, fields::{parse_when, zone_offset}, lexer::is_delim, search::V, store::Query};
 use std::cmp::Ordering;
 
 // ---------------------------------------------------------------- values
@@ -61,14 +61,18 @@ impl Op {
 /// A pattern for a whole value: literal text, any text, any one character.
 #[derive(Clone, PartialEq, Debug)]
 pub enum G { Lit(Vec<u8>), Any, One }
+/// With `fold`, the literal texts are in lower case and ASCII letters match in either case.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Glob(pub Vec<G>);
+pub struct Glob { pub g: Vec<G>, pub fold: bool }
 impl Glob {
+    pub fn new(g: Vec<G>) -> Glob { Glob { g, fold: false } }
+    fn folded(mut self) -> Glob { self.fold = true; self.g.iter_mut().for_each(|g| if let G::Lit(l) = g { l.make_ascii_lowercase() }); self }
     /// The text, if the pattern is just `*text*`.
-    pub fn contains(&self) -> Option<&[u8]> { if let [G::Any, G::Lit(l), G::Any] = &self.0[..] { Some(l) } else { None } }
-    pub fn matches(&self, v: &[u8]) -> bool {
+    pub fn contains(&self) -> Option<&[u8]> { if let [G::Any, G::Lit(l), G::Any] = &self.g[..] { Some(l) } else { None } }
+    pub fn matches(&self, v: &[u8]) -> bool { if self.fold { self.exact(&v.to_ascii_lowercase()) } else { self.exact(v) } }
+    fn exact(&self, v: &[u8]) -> bool {
         if let Some(l) = self.contains() { return memchr::memmem::find(v, l).is_some() }
-        let (p, mut i, mut k, mut back) = (&self.0, 0, 0, None);
+        let (p, mut i, mut k, mut back) = (&self.g, 0, 0, None);
         loop {
             let ok = match p.get(k) {
                 Some(G::Any) => { if k + 1 == p.len() { return true } k += 1; back = Some((k, i)); true }
@@ -88,9 +92,12 @@ impl Glob {
 }
 /// A search word with `*`: it has to start and end between delimiters unless a `*` stands there.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Word { parts: Vec<Vec<u8>>, open: bool, end: bool }
+pub struct Word { parts: Vec<Vec<u8>>, open: bool, end: bool, fold: bool }
 impl Word {
-    pub fn matches(&self, v: &[u8]) -> bool {
+    /// This text between delimiters, in upper or lower case.
+    pub fn folded(t: &[u8]) -> Word { Word { parts: vec![t.to_ascii_lowercase()], open: false, end: false, fold: true } }
+    pub fn matches(&self, v: &[u8]) -> bool { if self.fold { self.exact(&v.to_ascii_lowercase()) } else { self.exact(v) } }
+    fn exact(&self, v: &[u8]) -> bool {
         let (first, last) = (&self.parts[0], self.parts.last().unwrap());
         let left = |i: usize| self.open || i == 0 || is_delim(v[i - 1]) || is_delim(first[0]);
         let right = |e: usize| self.end || e == v.len() || is_delim(v[e]) || is_delim(last[last.len() - 1]);
@@ -108,8 +115,6 @@ fn overlaps(v: &[u8], t: &[u8], left: &dyn Fn(usize) -> bool, right: &dyn Fn(usi
     false
 }
 
-#[derive(Clone, Debug)]
-pub enum Operand { Field(String), Num(Num), Str(Vec<u8>) }
 /// A test of one field. `Search*` treats a missing field as "no", `where` treats it as unknown.
 #[derive(Clone, Debug)]
 pub enum Test {
@@ -137,17 +142,68 @@ pub enum Expr {
     Null(String),
     Const(bool),
     Text(Vec<u8>),
+    /// The same without regard to case: the most selective piece of the text, and the whole text if that is more.
+    Fold(Word, Option<Word>),
     Word(Word),
+    /// Everything that needs a calculation.
+    Calc(E),
     /// `from <= _time < to`
     Time(i64, i64),
 }
+impl Expr {
+    /// The same condition without regard to the case of ASCII letters.
+    pub fn fold(self) -> Expr {
+        let letters = |v: &[u8]| v.iter().any(|c| c.is_ascii_alphabetic());
+        match self {
+            Expr::And(v) => Expr::And(v.into_iter().map(Expr::fold).collect()),
+            Expr::Or(v) => Expr::Or(v.into_iter().map(Expr::fold).collect()),
+            Expr::Not(e) => Expr::Not(e.fold().into()),
+            Expr::Test { field, test, strict } => {
+                let lit = |v| Glob::new(vec![G::Lit(v)]).folded();
+                let test = match test { Test::Is(v) if letters(&v) => Test::Like(lit(v)), Test::IsNot(v) if letters(&v) => Test::NotLike(lit(v)), Test::Like(g) => Test::Like(g.folded()), Test::NotLike(g) => Test::NotLike(g.folded()), t => t };
+                Expr::Test { field, test, strict }
+            }
+            Expr::Text(t) if letters(&t) => { let q = Query::new(&t); let b = q.best(); Expr::Fold(Word::folded(b), (b.len() < t.len()).then(|| Word::folded(&t))) }
+            Expr::Word(mut w) => { w.fold = true; w.parts.iter_mut().for_each(|p| p.make_ascii_lowercase()); Expr::Word(w) }
+            e => e,
+        }
+    }
+}
+/// `Values` and `List` hold the largest number of values shown, 0 for all; `Perc` holds thousandths of a percent.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Func { Count, Sum, Avg, Min, Max, Dc }
+pub enum Func { Count, Sum, Avg, Min, Max, Dc, Values(u32), List(u32), First, Last, Earliest, Latest, Perc(u32), Range, Mode, /** of a sample or of everything, and its root */ Var { all: bool, root: bool } }
+impl Func {
+    fn parse(f: &str) -> Option<Func> {
+        Some(match f {
+            "count" | "c" => Func::Count, "sum" => Func::Sum, "avg" | "mean" => Func::Avg, "min" => Func::Min, "max" => Func::Max, "dc" | "distinct_count" | "estdc" => Func::Dc,
+            "values" => Func::Values(0), "list" => Func::List(100), "first" => Func::First, "last" => Func::Last, "earliest" => Func::Earliest, "latest" => Func::Latest,
+            "median" => Func::Perc(50_000), "range" => Func::Range, "mode" => Func::Mode,
+            "var" => Func::Var { all: false, root: false }, "varp" => Func::Var { all: true, root: false }, "stdev" => Func::Var { all: false, root: true }, "stdevp" => Func::Var { all: true, root: true },
+            f => {
+                let p: f64 = f.strip_prefix("perc").or(f.strip_prefix("exactperc")).or(f.strip_prefix('p')).filter(|p| p.starts_with(|c: char| c.is_ascii_digit()))?.parse().ok()?;
+                if p > 100.0 { return None }
+                Func::Perc((p * 1000.0).round() as u32)
+            }
+        })
+    }
+    pub fn timed(self) -> bool { matches!(self, Func::Earliest | Func::Latest) }
+}
 #[derive(Clone, Debug)]
 pub struct Agg { pub f: Func, pub field: Option<String>, pub name: String }
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Where(Expr),
+    /// Like the search in front.
+    Search(Expr),
+    /// `lenient`: a column that does not exist counts as missing. Names that start with a zero byte are not shown.
+    Eval { set: Vec<(String, E)>, lenient: bool },
+    Rename(Vec<(String, String)>),
+    /// Exactly these columns.
+    Table(Vec<String>),
+    /// `fillnull` for all columns.
+    Fill(V),
+    /// Keep the first `n` rows of every combination of values; `empty`: also those without a value.
+    Dedup { n: usize, fields: Vec<String>, empty: bool },
     Fields { remove: bool, names: Vec<String> },
     Stats { aggs: Vec<Agg>, by: Vec<String> },
     Timechart { span: Option<i64>, limit: usize, agg: Vec<Agg>, by: Option<String> },
@@ -213,7 +269,7 @@ fn stages(s: &str) -> R<Vec<&str>> {
     v.push(&s[from..]);
     Ok(v)
 }
-fn quoted(s: &str, i: &mut usize, q: char) -> R<String> {
+pub(crate) fn quoted(s: &str, i: &mut usize, q: char) -> R<String> {
     // Escapes stay in: what they mean depends on where the text is used.
     let a = *i + 1;
     let mut esc = false;
@@ -222,6 +278,7 @@ fn quoted(s: &str, i: &mut usize, q: char) -> R<String> {
     }
     Err("a quote is not closed".into())
 }
+pub(crate) fn plain_text(s: &str) -> String { String::from_utf8_lossy(&plain(s, false).0).into_owned() }
 /// Resolve `\"`, `\\`, `\|`; with `wild`, split at unescaped `*`. Any other backslash stands for itself.
 fn plain(s: &str, wild: bool) -> (Vec<u8>, Option<Glob>) {
     let (mut g, mut cur, mut it) = (vec![], vec![], s.chars().peekable());
@@ -232,7 +289,7 @@ fn plain(s: &str, wild: bool) -> (Vec<u8>, Option<Glob>) {
     }
     if g.is_empty() { return (cur, None) }
     if !cur.is_empty() { g.push(G::Lit(cur)) }
-    (vec![], Some(Glob(g)))
+    (vec![], Some(Glob::new(g)))
 }
 
 struct P<'a> { t: Vec<K>, i: usize, now: i64, tz: i64, from: Option<i64>, to: Option<i64>, name: &'a str }
@@ -323,8 +380,8 @@ impl P<'_> {
         match plain(&w, true) {
             (t, None) => if Query::new(&t).is_empty() { Err(format!("`{w}` has nothing to search for")) } else { Ok(Expr::Text(t)) },
             (_, Some(g)) => {
-                let parts: Vec<Vec<u8>> = g.0.iter().filter_map(|x| if let G::Lit(l) = x { Some(l.clone()) } else { None }).collect();
-                Ok(if parts.is_empty() { Expr::All } else { Expr::Word(Word { parts, open: g.0[0] == G::Any, end: g.0.last() == Some(&G::Any) }) })
+                let parts: Vec<Vec<u8>> = g.g.iter().filter_map(|x| if let G::Lit(l) = x { Some(l.clone()) } else { None }).collect();
+                Ok(if parts.is_empty() { Expr::All } else { Expr::Word(Word { parts, open: g.g[0] == G::Any, end: g.g.last() == Some(&G::Any), fold: false }) })
             }
         }
     }
@@ -334,92 +391,20 @@ impl P<'_> {
             Test::Num(op, Num::I(moment(v, self.now, self.tz)?))
         } else {
             match (op, plain(v, true)) {
-                (Op::Eq, (_, Some(g))) => if g.0 == [G::Any] { Test::Any } else { Test::Like(g) },
-                (Op::Ne, (_, Some(g))) => if g.0 == [G::Any] { return Ok(Expr::Const(false)) } else { Test::NotLike(g) },
+                (Op::Eq, (_, Some(g))) => if g.g == [G::Any] { Test::Any } else { Test::Like(g) },
+                (Op::Ne, (_, Some(g))) => if g.g == [G::Any] { return Ok(Expr::Const(false)) } else { Test::NotLike(g) },
+                (Op::Eq | Op::Ne, (t, _)) if t.contains(&b'/') && Net::parse(&t).is_some() => {
+                    // A network, or this very text. A line without the field does not match.
+                    let f = || E::Field(field.clone(), 0);
+                    let e = E::Or(vec![E::Net(f().into(), vec![Net::parse(&t).unwrap()]), E::Cmp(Op::Eq, f().into(), E::Lit(V::Str(t)).into())]);
+                    return Ok(Expr::Calc(E::And(vec![E::Call(F::IsNotNull, vec![f()], 0), if op == Op::Eq { e } else { E::Not(e.into()) }])));
+                }
                 (Op::Eq, (t, _)) => Test::Is(t),
                 (Op::Ne, (t, _)) => Test::IsNot(t),
                 (op, _) => { let t = plain(v, false).0; Test::Order(op, Num::parse(&t), t) }
             }
         };
         Ok(Expr::Test { field, test, strict: false })
-    }
-
-    // --- where: AND binds more tightly than OR
-    fn cond(&mut self, depth: usize) -> R<Expr> {
-        if depth > 100 { return Err("the expression is nested too deeply".into()) }
-        let mut any = vec![];
-        loop {
-            let mut all = vec![self.cond_not(depth)?];
-            while self.iword("AND") { all.push(self.cond_not(depth)?) }
-            any.push(if all.len() == 1 { all.pop().unwrap() } else { Expr::And(all) });
-            if !self.iword("OR") { break }
-        }
-        Ok(if any.len() == 1 { any.pop().unwrap() } else { Expr::Or(any) })
-    }
-    fn cond_not(&mut self, depth: usize) -> R<Expr> {
-        if depth > 100 { return Err("the expression is nested too deeply".into()) }
-        if self.iword("NOT") { return Ok(Expr::Not(self.cond_not(depth + 1)?.into())) }
-        if self.eat(&K::Open) {
-            let e = self.cond(depth + 1)?;
-            return if self.eat(&K::Close) { Ok(e) } else { self.err("`)`") };
-        }
-        if let (Some(K::Word(f)), Some(K::Open)) = (self.peek().cloned(), self.t.get(self.i + 1)) {
-            self.i += 2;
-            let e = match &f.to_ascii_lowercase()[..] {
-                n @ ("isnull" | "isnotnull") => { let e = Expr::Null(self.field()?); if n == "isnull" { e } else { Expr::Not(e.into()) } }
-                "like" => {
-                    let field = self.field()?;
-                    if !self.eat(&K::Comma) { return self.err("`,`") }
-                    let Some(K::Str(p)) = self.next() else { self.i -= 1; return self.err("a pattern in double quotes") };
-                    let (mut g, mut cur) = (vec![], vec![]);
-                    for &c in &plain(&p, false).0 {
-                        if matches!(c, b'%' | b'_') { if !cur.is_empty() { g.push(G::Lit(std::mem::take(&mut cur))) } g.push(if c == b'%' { G::Any } else { G::One }) } else { cur.push(c) }
-                    }
-                    if !cur.is_empty() { g.push(G::Lit(cur)) }
-                    g.dedup_by(|a, b| *a == G::Any && *b == G::Any);
-                    Expr::Test { field, test: Test::Like(Glob(g)), strict: true }
-                }
-                _ => return Err(format!("where: unknown function `{f}`; available: isnull, isnotnull, like")),
-            };
-            return if self.eat(&K::Close) { Ok(e) } else { self.err("`)`") };
-        }
-        let a = self.operand()?;
-        let Some(K::Op(op)) = self.peek().cloned() else { return self.err("a comparison") };
-        self.i += 1;
-        let b = self.operand()?;
-        let flip = match op { Op::Lt => Op::Gt, Op::Le => Op::Ge, Op::Gt => Op::Lt, Op::Ge => Op::Le, o => o };
-        Ok(match (a, b) {
-            (Operand::Field(a), Operand::Field(b)) => Expr::Fields(a, op, b),
-            (Operand::Field(f), v) => self.cond_test(f, op, v)?,
-            (v, Operand::Field(f)) => self.cond_test(f, flip, v)?,
-            (Operand::Num(a), Operand::Num(b)) => Expr::Const(op.holds(a.cmp(b))),
-            (Operand::Str(a), Operand::Str(b)) => Expr::Const(op.holds(a.cmp(&b))),
-            _ => return Err("where: cannot compare a number with a text".into()),
-        })
-    }
-    fn cond_test(&self, field: String, op: Op, v: Operand) -> R<Expr> {
-        let test = match v {
-            // `_time` counts seconds, as in SPL; times are kept in milliseconds.
-            Operand::Num(n) if field == "_time" => Test::Num(op, Num::exact(n.nano().ok_or("where: not a time")? * 1000)),
-            Operand::Str(s) if field == "_time" => Test::Num(op, Num::I(moment(&String::from_utf8_lossy(&s), self.now, self.tz)?)),
-            Operand::Num(n) => Test::Num(op, n),
-            Operand::Str(s) => Test::Text(op, s),
-            Operand::Field(_) => unreachable!(),
-        };
-        Ok(Expr::Test { field, test, strict: true })
-    }
-    fn operand(&mut self) -> R<Operand> {
-        let neg = self.eat(&K::Sign('-'));
-        match self.next() {
-            Some(K::Word(w)) => match Num::parse(format!("{}{w}", if neg { "-" } else { "" }).as_bytes()) {
-                Some(n) => Ok(Operand::Num(n)),
-                None if !neg => Ok(Operand::Field(w)),
-                None => Err("where: arithmetic is not available yet".into()),
-            },
-            Some(K::Quoted(f)) if !neg => Ok(Operand::Field(f)),
-            Some(K::Str(s)) if !neg => Ok(Operand::Str(plain(&s, false).0)),
-            _ => { self.i -= 1; self.err("a field, a number or a text in double quotes") }
-        }
     }
 
     // --- aggregation
@@ -429,12 +414,11 @@ impl P<'_> {
             let Some(K::Word(f)) = self.peek().cloned() else { return if v.is_empty() { self.err("a function such as count or sum(field)") } else { Ok(v) } };
             if !v.is_empty() && f.eq_ignore_ascii_case("by") { return Ok(v) }
             self.i += 1;
-            let func = match &f.to_ascii_lowercase()[..] {
-                "count" | "c" => Func::Count, "sum" => Func::Sum, "avg" | "mean" => Func::Avg, "min" => Func::Min, "max" => Func::Max, "dc" | "distinct_count" => Func::Dc,
-                _ => return Err(format!("{}: unknown function `{f}`; available: count, sum, avg, min, max, dc", self.name)),
+            let Some(mut func) = Func::parse(&f.to_ascii_lowercase()) else {
+                return Err(format!("{}: unknown function `{f}`; available: count, sum, avg, min, max, dc, values, list, first, last, earliest, latest, median, p95 (any percentile), range, mode, stdev, stdevp, var, varp", self.name));
             };
             let mut field = None;
-            if self.eat(&K::Open) { if !self.eat(&K::Close) { field = Some(self.field()?); if !self.eat(&K::Close) { return self.err("`)`") } } }
+            if self.eat(&K::Open) { if !self.eat(&K::Close) { field = Some(self.field()?); if let (Func::Values(n) | Func::List(n), true) = (&mut func, self.t.get(self.i) == Some(&K::Comma)) { self.i += 1; *n = self.number()? as u32 } if !self.eat(&K::Close) { return self.err("`)`") } } }
             if field.is_none() && func != Func::Count { return Err(format!("{}: {f} needs a field, as in {f}(bytes)", self.name)) }
             let mut name = field.as_ref().map_or(f.clone(), |x| format!("{f}({x})"));
             if self.iword("as") { name = self.field()? }
@@ -486,6 +470,67 @@ fn lex(s: &str, search: bool) -> R<Vec<K>> {
     Ok(t)
 }
 
+/// A condition of `where`, with the tests that are fast on compressed columns taken out of the general form.
+fn lower(e: E) -> Expr {
+    let test = |field: &str, op: Op, v: &V| -> Option<Expr> {
+        let test = match v {
+            // `_time` counts seconds, as in SPL; times are kept in milliseconds.
+            V::Num(n) if field == "_time" => Test::Num(op, Num::exact(n.nano()? * 1000)),
+            V::Time(t) if field == "_time" => Test::Num(op, Num::I(*t)),
+            V::Num(n) => Test::Num(op, *n),
+            V::Str(s) if field != "_time" => Test::Text(op, s.clone()),
+            _ => return None,
+        };
+        Some(Expr::Test { field: field.into(), test, strict: true })
+    };
+    match e {
+        E::Bool(b) => Expr::Const(b),
+        E::And(v) => Expr::And(v.into_iter().map(lower).collect()),
+        E::Or(v) => Expr::Or(v.into_iter().map(lower).collect()),
+        E::Not(e) => Expr::Not(lower(*e).into()),
+        E::Cmp(op, a, b) => {
+            let flip = match op { Op::Lt => Op::Gt, Op::Le => Op::Ge, Op::Gt => Op::Lt, Op::Ge => Op::Le, o => o };
+            match (&*a, &*b) { (E::Field(a, _), E::Field(b, _)) => Some(Expr::Fields(a.clone(), op, b.clone())), (E::Field(f, _), E::Lit(v)) => test(f, op, v), (E::Lit(v), E::Field(f, _)) => test(f, flip, v), _ => None }.unwrap_or(Expr::Calc(E::Cmp(op, a, b)))
+        }
+        E::Call(f, a, tz) => match (f, &a[..]) {
+            (F::IsNull, [E::Field(n, _)]) => Expr::Null(n.clone()),
+            (F::IsNotNull, [E::Field(n, _)]) => Expr::Not(Expr::Null(n.clone()).into()),
+            (F::In, [E::Field(n, _), v @ ..]) => v.iter().map(|v| if let E::Lit(v) = v { test(n, Op::Eq, v) } else { None }).collect::<Option<Vec<_>>>().map(Expr::Or).unwrap_or_else(|| Expr::Calc(E::Call(f, a.clone(), tz))),
+            _ => Expr::Calc(E::Call(f, a, tz)),
+        },
+        E::Glob(e, g) => if let E::Field(f, _) = &*e { Expr::Test { field: f.clone(), test: Test::Like(g), strict: true } } else { Expr::Calc(E::Glob(e, g)) },
+        e => Expr::Calc(e),
+    }
+}
+/// Take `eval(...)` out of the arguments of functions: the text with a short name in each place, and the expressions.
+fn inner_evals(s: &str) -> R<(String, Vec<&str>)> {
+    let (b, mut o, mut v, mut from, mut i) = (s.as_bytes(), String::new(), vec![], 0, 0);
+    while i < b.len() {
+        if matches!(b[i], b'"' | b'\'') { let q = b[i] as char; quoted(s, &mut i, q)?; continue }
+        if s.get(i..i + 5).is_some_and(|w| w.eq_ignore_ascii_case("eval(")) && i > 0 && matches!(b[i - 1], b'(' | b' ') {
+            let (a, mut depth) = (i, 0);
+            i += 4;
+            loop {
+                match b.get(i) { None => return Err("eval( is not closed".into()), Some(b'(') => depth += 1, Some(b')') => depth -= 1, Some(b'"' | b'\'') => { let q = b[i] as char; quoted(s, &mut i, q)?; continue } _ => {} }
+                i += 1;
+                if depth == 0 { break }
+            }
+            o += &s[from..a];
+            o += &format!("\0{}\0", v.len());
+            v.push(&s[a..i]);
+            from = i;
+        } else { i += 1 }
+    }
+    Ok((o + &s[from..], v))
+}
+fn span_of(v: &str, name: &str) -> R<Span> {
+    let bad = || format!("{name}: `{v}` is not a span: use for example 5m, 1h or 1d");
+    let d = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+    if d == v.len() { return Num::parse(v.as_bytes()).and_then(|n| n.nano()).filter(|&n| n > 0 && n < 1 << 100).map(Span::Num).ok_or_else(bad) }
+    let n: i64 = if d == 0 { 1 } else { v[..d].parse().map_err(|_| bad())? };
+    unit(&v[d..]).and_then(|u| u.checked_mul(n)).filter(|&x| x > 0).map(|x| Span::Time(x, 0)).ok_or_else(bad)
+}
+
 /// `now` in ms; `tz`: offset of the time zone for dates and day boundaries, in ms.
 pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
     let st = stages(s)?;
@@ -501,22 +546,111 @@ pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
         let at = c.find(|x: char| !x.is_ascii_alphanumeric() && x != '_').unwrap_or(c.len());
         let (name, rest) = c.split_at(at);
         let low = name.to_ascii_lowercase();
-        let mut q = p(lex(rest, false)?, name);
-        g.cmds.push(match &low[..] {
+        // Commands with expressions have a syntax of their own.
+        match &low[..] {
+            "where" => { g.cmds.push(Cmd::Where(lower(eval::expression(rest, now, tz, "where", true)?))); continue }
+            "eval" => { g.cmds.push(Cmd::Eval { set: eval::assignments(rest, now, tz)?, lenient: false }); continue }
+            "search" => {
+                let mut q = p(lex(rest, true)?, "search");
+                let e = q.search(0)?;
+                q.end()?;
+                if q.from.is_some() || q.to.is_some() { return Err("earliest and latest are only possible in the first search".into()) }
+                g.cmds.push(Cmd::Search(e));
+                continue;
+            }
+            _ => {}
+        }
+        let (short, inner) = if matches!(&low[..], "stats" | "timechart") { inner_evals(rest)? } else { (rest.into(), vec![]) };
+        if !inner.is_empty() {
+            let set = inner.iter().map(|t| Ok((t.to_string(), { let e = eval::expression(&t[4..], now, tz, name, false)?; if e.cond() { E::Call(F::If, vec![e, E::Lit(V::Num(Num::I(1))), E::Null], 0) } else { e } }))).collect::<R<Vec<_>>>()?;
+            g.cmds.push(Cmd::Eval { set, lenient: false });
+        }
+        let named = |mut v: Vec<Agg>| { for a in &mut v { for (i, t) in inner.iter().enumerate() { let k = format!("\0{i}\0"); a.name = a.name.replace(&k, t); if a.field.as_ref() == Some(&k) { a.field = Some(t.to_string()) } } } v };
+        let mut q = p(lex(&short, false)?, name);
+        let cmd = match &low[..] {
             "" => return Err("a command is missing after `|`".into()),
-            "where" => { let e = q.cond(0)?; Cmd::Where(e) }
+            "table" => Cmd::Table(q.list()?),
+            "rename" => {
+                let mut v = vec![];
+                while q.peek().is_some() {
+                    let a = q.field()?;
+                    if !q.iword("as") { return q.err("`as`") }
+                    let b = q.field()?;
+                    if a.contains('*') || b.contains('*') { return Err("rename: * is not available".into()) }
+                    if [&a, &b].iter().any(|n| *n == "_raw" || *n == "_pos") || b == "_time" { return Err("rename: _raw and _pos keep their names, and nothing can become _time; use eval".into()) }
+                    v.push((a, b));
+                    q.eat(&K::Comma);
+                }
+                if v.is_empty() { return q.err("a field name") }
+                Cmd::Rename(v)
+            }
+            "fillnull" => {
+                let v = q.option("value")?.map_or(V::Num(Num::I(0)), |v| eval::assign("", V::Str(eval::unquote(&v))));
+                if q.peek().is_none() { Cmd::Fill(v) } else { Cmd::Eval { set: q.list()?.into_iter().map(|f| { let e = E::Call(F::Coalesce, vec![E::Field(f.clone(), 0), E::Lit(v.clone())], 0); (f, e) }).collect(), lenient: true } }
+            }
+            "bin" | "bucket" => {
+                let (mut span, mut field, mut to) = (None, None, None);
+                while q.peek().is_some() {
+                    if let Some(v) = q.option("span")? { span = Some(v) } else if field.is_none() { field = Some(q.field()?) } else if q.iword("as") { to = Some(q.field()?) } else { return q.err("span= or `as`") }
+                }
+                let (Some(span), Some(f)) = (span, field) else { return Err(format!("{low}: write for example {low} _time span=1h or {low} bytes span=1000")) };
+                let s = match span_of(&span, &low)? { Span::Time(s, _) => Span::Time(s, origin(s, tz)), _ if f == "_time" => return Err(format!("{low}: _time needs a unit, as in span=5m")), s => s };
+                let to = to.unwrap_or(f.clone());
+                if [&f, &to].iter().any(|n| *n == "_raw" || *n == "_pos") && to != "_time" && (to == "_raw" || to == "_pos") { return Err(format!("{low}: `{to}` cannot be changed")) }
+                Cmd::Eval { set: vec![(to, E::Floor(E::Field(f, 0).into(), s))], lenient: false }
+            }
+            "rex" => {
+                let (mut field, mut sed, mut pat) = ("_raw".to_string(), false, None);
+                while q.peek().is_some() {
+                    if let Some(v) = q.option("field")? { field = plain_text(&v) }
+                    else if let Some(v) = q.option("mode")? { if v != "sed" { return Err("rex: the only mode is sed".into()) } sed = true }
+                    else if let Some(v) = q.option("max_match")? { if v != "1" { return Err("rex: only the first match is taken; max_match is not available".into()) } }
+                    else if let (Some(K::Str(p)), None) = (q.peek().cloned(), &pat) { q.i += 1; pat = Some(eval::unquote(&p)) } else { return q.err("field=, mode=sed or a regular expression in double quotes") }
+                }
+                let Some(pat) = pat.map(|p| String::from_utf8_lossy(&p).into_owned()) else { return q.err("a regular expression in double quotes") };
+                let of = Box::new(E::Field(field.clone(), 0));
+                if sed {
+                    if field == "_raw" || field == "_pos" { return Err("rex: mode=sed needs field=, and cannot change _raw or _pos".into()) }
+                    Cmd::Eval { set: vec![(field, eval::sed(of, &pat)?)], lenient: false }
+                } else {
+                    let re = eval::regex(&pat)?;
+                    let names: Vec<(usize, String)> = re.capture_names().enumerate().filter_map(|(i, n)| Some((i, n?.to_string()))).collect();
+                    if names.is_empty() { return Err("rex: the expression needs a named group, as in \"port=(?<port>\\d+)\"".into()) }
+                    if names.iter().any(|n| n.1.starts_with('_')) { return Err("rex: names must not start with _".into()) }
+                    let all = "\0rex".to_string();
+                    Cmd::Eval { set: std::iter::once((all.clone(), E::Groups(of, re))).chain(names.into_iter().map(|(i, n)| (n.clone(), E::Group(i - 1, E::Field(all.clone(), 0).into(), E::Field(n, 0).into())))).collect(), lenient: true }
+                }
+            }
+            "regex" => {
+                let (field, op) = if q.t.len() == 1 { ("_raw".into(), Op::Eq) } else { let f = q.field()?; match q.next() { Some(K::Op(o @ (Op::Eq | Op::Ne))) => (f, o), _ => { q.i -= 1; return q.err("= or !=") } } };
+                let Some(K::Str(p)) = q.next() else { q.i -= 1; return q.err("a regular expression in double quotes") };
+                let e = E::Regex(E::Field(field, 0).into(), eval::regex(&String::from_utf8_lossy(&eval::unquote(&p)))?);
+                Cmd::Where(Expr::Calc(if op == Op::Eq { e } else { E::Not(e.into()) }))
+            }
+            "dedup" => {
+                let (mut n, mut fields, mut empty, mut keys) = (1, vec![], false, vec![]);
+                if let Ok(x) = q.number() { n = x }
+                if n == 0 { return Err("dedup: the number of rows to keep must be at least 1".into()) }
+                while q.peek().is_some() {
+                    if let Some(v) = q.option("keepempty")? { empty = matches!(&v.to_ascii_lowercase()[..], "true" | "t" | "1") }
+                    else if ["keepevents", "consecutive"].iter().any(|o| q.word(o) && q.t.get(q.i + 1) == Some(&K::Op(Op::Eq))) { return q.err("a field or keepempty=true; other options are not available") }
+                    else if !fields.is_empty() && q.iword("sortby") { while q.peek().is_some() { let d = q.eat(&K::Sign('-')); if !d { q.eat(&K::Sign('+')); } keys.push((q.field()?, d)); } }
+                    else { fields.push(q.field()?); q.eat(&K::Comma); }
+                }
+                if fields.is_empty() { return q.err("a field name") }
+                let d = Cmd::Dedup { n, fields, empty };
+                if keys.is_empty() { d } else { g.cmds.push(d); Cmd::Sort { n: usize::MAX, keys } }
+            }
             "fields" => { let remove = q.eat(&K::Sign('-')); if !remove { q.eat(&K::Sign('+')); } Cmd::Fields { remove, names: q.list()? } }
-            "stats" => { let aggs = q.aggs()?; let by = if q.iword("by") { q.list()? } else { vec![] }; Cmd::Stats { aggs, by } }
+            "stats" => { let aggs = named(q.aggs()?); let by = if q.iword("by") { q.list()? } else { vec![] }; Cmd::Stats { aggs, by } }
             "timechart" => {
                 let (mut span, mut limit) = (None, 10);
                 loop {
                     if let Some(v) = q.option("span")? {
-                        let d = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
-                        let n: i64 = if d == 0 { 1 } else { v[..d].parse().map_err(|_| "timechart: bad span")? };
-                        span = Some(unit(&v[d..]).and_then(|u| u.checked_mul(n)).filter(|&x| x > 0).ok_or(format!("timechart: `{v}` is not a span: use for example 5m, 1h or 1d"))?);
+                        span = Some(match span_of(&v, "timechart")? { Span::Time(s, _) => s, _ => return Err(format!("timechart: `{v}` needs a unit, as in span=5m")) });
                     } else if let Some(v) = q.option("limit")? { limit = v.parse().map_err(|_| "timechart: limit needs a number")? } else { break }
                 }
-                let agg = q.aggs()?;
+                let agg = named(q.aggs()?);
                 let by = if q.iword("by") { Some(q.field()?) } else { None };
                 Cmd::Timechart { span, limit, agg, by }
             }
@@ -545,9 +679,10 @@ pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
                 Cmd::Sort { n: if n == 0 { usize::MAX } else { n }, keys }
             }
             "head" => { let n = if let Some(v) = q.option("limit")? { v.parse().map_err(|_| "head: limit needs a number")? } else if q.peek().is_none() { 10 } else { q.number()? }; Cmd::Head(n) }
-            "eval" | "rex" | "bin" | "bucket" | "dedup" | "lookup" | "eventstats" | "streamstats" | "join" | "append" => return Err(format!("the command `{low}` is planned but not available yet")),
-            _ => return Err(format!("unknown command `{name}`; available: where, fields, stats, timechart, top, rare, sort, head")),
-        });
+            "lookup" | "eventstats" | "streamstats" | "join" | "append" => return Err(format!("the command `{low}` is planned but not available yet")),
+            _ => return Err(format!("unknown command `{name}`; available: search, where, eval, rex, regex, bin, dedup, rename, fields, table, fillnull, stats, timechart, top, rare, sort, head")),
+        };
+        g.cmds.push(cmd);
         q.end()?;
     }
     Ok(g)

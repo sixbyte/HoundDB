@@ -258,7 +258,7 @@ The 551 MB sign-in log received as 324 small parts (64 KB cells, to imitate a la
 - Search works on text between delimiters. `find corp` does not find `corp.example`, field names are not searched, and part of an ISO timestamp is not found.
 - Numbers and times are not in the filters, so searching for a bare number reads every cell.
 - The largest run had about 8,800 tiny cells, or 130 of normal size, so nothing here proves behaviour at petabyte scale. Disk and object-storage latency were not measured.
-- `find` has no substring, regular expression or range search. `search` has wildcards and ranges on fields, but no regular expressions.
+- `find` has no substring, regular expression or range search. `search` has them.
 - One machine only: no replication. A lost disk loses the store unless you keep a copy.
 - The map is the largest overhead for small logs with many unique ids (42 % of the Zeek store).
 - The receiver has no authentication or encryption. Keep it on localhost or behind a trusted proxy.
@@ -492,7 +492,7 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 - 検索の単位は区切り文字で囲まれた文字列です。`corp` で `corp.example` は見つかりません。項目名と、ISO形式の時刻の一部も検索できません。
 - 数値と時刻はフィルタに入らないため、数値だけの検索は全セルを読みます。
 - 最大でも、通常サイズで130セル、極小サイズで約8,800セルの試験です。PB規模の挙動や、ディスク・オブジェクトストレージの遅延は確認していません。
-- `find` では部分一致、正規表現、範囲検索はできません。`search` では項目に対するワイルドカードと範囲指定が使えますが、正規表現は使えません。
+- `find` では部分一致、正規表現、範囲検索はできません。`search` では使えます。
 - 1台構成で、複製機能はありません。複製がなければ、ディスクの故障でストアを失います。
 - 固有IDの多い小さなログでは、地図層の割合が大きくなります（Zeekでは容量の42%）。
 - 受信口に認証と暗号化はありません。localhostか、信頼できるプロキシの内側で使ってください。

@@ -1,5 +1,5 @@
 """Random searches compared with a plain Python evaluation of the same log, sealed, unsealed and half of each."""
-import datetime as dt, json, random, re, socket, subprocess, sys, tempfile, time
+import datetime as dt, json, math, random, re, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 B = "target/release/hounddb"; d = tempfile.mkdtemp(); seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1; rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 400
@@ -172,7 +172,131 @@ def case(i):
         if len(a["rows"]) == len(w) and all(all(same(p, q) for p, q in zip(x, y)) for x, y in zip(a["rows"], w)): return None
         return f"{len(a['rows'])} groups, expected {len(w)}\n" + "\n".join(f"{x}\n{[str(v) for v in y]}" for x, y in zip(a["rows"], w) if not all(same(p, q) for p, q in zip(x, y)))[:900]
     return f"{q} | stats count {' '.join(f'{fn}({f}) as x{i}' for i, (fn, f) in enumerate(aggs))}" + (f" by {' '.join(repr(b) for b in by)}" if by else ""), st, opt
-todo = [case(i) for i in range(rounds)]
+# --- calculations and the commands around them. A row is a line with its own copy of the fields
+low = lambda v: v.translate({c: c + 32 for c in range(65, 91)})
+def settle(v):  # as eval::assign
+    if isinstance(v, str) and num(v) is not None and "e" not in v.lower():
+        a, _, b = v.lstrip("-").partition("."); c = (str(int(a)) if len(a) < 19 else a) + ("." + b.rstrip("0") if b.rstrip("0") else "")
+        if len(b) <= 9 and v in (c, "-" + c) and v != "-0": return num(v)
+    return v
+val = lambda v: v if isinstance(v, Fraction) else num(v)
+def exact(v): n = abs(v * 10**9).numerator; return ("-" if v < 0 else "") + f"{n // 10**9}.{n % 10**9:09d}".rstrip("0")
+txt = lambda v: v if isinstance(v, str) else str(v.numerator) if v.denominator == 1 else exact(v) if (v * 10**9).denominator == 1 else repr(float(v))
+fl = lambda x, u=1: Fraction(x.numerator * u.denominator // (x.denominator * u.numerator)) * u if isinstance(u, Fraction) else Fraction(x.numerator // x.denominator)
+def rnd(x): return fl(abs(x) + Fraction(1, 2)) * (-1 if x < 0 else 1)
+def all_(f, *g): return lambda x: None if any(h(x) is None for h in g) else f(*(h(x) for h in g))
+def nexpr(n=2):
+    k = r.random(); f = r.choice(["n", "status", "net.port", "f"])
+    if n == 0 or k < .3: return f"'{f}'", lambda x: val(x[1].get(f)) if x[1].get(f) is not None else None
+    if k < .4: c = r.choice(["2", "0.5", "-3", "1000"]); return c, lambda x: Fraction(c)
+    a, g = nexpr(n - 1); b, h = nexpr(n - 1)
+    if k < .7: o = r.choice("+-*"); return f"({a} {o} {b})", all_({"+": lambda p, q: p + q, "-": lambda p, q: p - q, "*": lambda p, q: p * q}[o], g, h)
+    if k < .75: return f"floor({a})", all_(fl, g)
+    if k < .8: return f"abs({a})", all_(abs, g)
+    if k < .85: return f"round({a})", all_(rnd, g)
+    if k < .9: c, e = sexpr(0); return f"len({c})", all_(lambda s: Fraction(len(txt(s))), e)
+    c, e = econd(n - 1); return f"if({c}, {a}, {b})", lambda x: g(x) if e(x) else h(x)
+def sexpr(n=2):
+    k = r.random(); f = r.choice(["user", "ip", "host", "url", "event", "path", "ua", "nothere"])
+    if n == 0 or k < .3: return f, lambda x: x[1].get(f)
+    a, g = sexpr(n - 1); b, h = sexpr(n - 1)
+    if k < .45: i, m = r.choice([1, 2, 5]), r.choice([1, 4]); return f"substr({a}, {i}, {m})", all_(lambda s: txt(s)[i - 1:i - 1 + m], g)
+    if k < .55: return f"substr({a}, -3)", all_(lambda s: txt(s)[-3:], g)
+    if k < .65: return f"upper({a})", all_(lambda s: txt(s).upper(), g)
+    if k < .72: return f'replace({a}, "([0-9])([a-z.])", "\\2<\\1>")', all_(lambda s: re.sub("([0-9])([a-z.])", r"\2<\1>", txt(s)), g)
+    if k < .8: return f'({a} . "-" . {b})', all_(lambda s, t: txt(s) + "-" + txt(t), g, h)
+    if k < .9: return f"coalesce({a}, {b})", lambda x: g(x) if g(x) is not None else h(x)
+    c, e = econd(n - 1); return f'case({c}, {a}, isnull({b}), "none")', lambda x: g(x) if e(x) else "none" if h(x) is None else None
+def econd(n=1):
+    k = r.random()
+    if n == 0 or k < .7:
+        k = r.random(); s, g = sexpr(1)
+        if k < .3: a, h = nexpr(1); o = r.choice(["<", "<=", ">", ">="]); c = r.choice(["200", "443", "0.5"]); return f"{a} {o} {c}", lambda x: None if h(x) is None else OPS[o](h(x), Fraction(c))
+        if k < .5: v = some("user"); return f"{s} = {q_(v)}", lambda x: None if g(x) is None else txt(g(x)) == v
+        if k < .65: return f'match({s}, "[a-c]\\d|^h.*9")', lambda x: None if g(x) is None else bool(re.search(r"[a-c]\d|^h.*9", txt(g(x)), re.A))
+        if k < .8: m = r.choice([16, 24, 23, 30]); return f'cidrmatch("10.0.1.0/{m}", ip)', lambda x: None if x[1].get("ip") is None else (lambda t: (t[0] << 24 | t[1] << 16 | t[2] << 8 | t[3]) >> (32 - m) == (10 << 24 | 1 << 8) >> (32 - m))([int(p) for p in x[1]["ip"].split(".")])
+        if k < .9: return f"isnull({s})", lambda x: g(x) is None
+        return f'{s} LIKE "%er_%"', lambda x: None if g(x) is None else bool(re.fullmatch(".*er..*", txt(g(x)), re.S))
+    a, f = econd(n - 1); b, g = econd(n - 1)
+    if k < .8: return f"NOT ({a})", lambda x: None if f(x) is None else not f(x)
+    if k < .9: return f"({a} AND {b})", lambda x: False if f(x) is False or g(x) is False else None if f(x) is None or g(x) is None else True
+    return f"({a} OR {b})", lambda x: True if f(x) or g(x) else None if f(x) is None or g(x) is None else False
+rank = lambda v: (0, v, b"") if isinstance(v, Fraction) else order(v)
+def more(fn, f, rows):
+    v = [(x[1][f], x) for x in rows if x[1].get(f) is not None]; n = sorted(val(a) for a, _ in v if val(a) is not None)
+    if fn == "values": return sorted({txt(a) for a, _ in v}, key=order) or None
+    if fn == "list": return [txt(a) for a, _ in v][:100] or None
+    if fn in ("first", "last"): return v[0 if fn == "first" else -1][0] if v else None
+    if fn in ("earliest", "latest"): v = [p for p in v if p[1][2] is not None]; return None if not v else min(v, key=lambda p: (p[1][2], p[1][3]))[0] if fn == "earliest" else max(v, key=lambda p: (p[1][2], p[1][3]))[0]
+    if fn == "mode": g = {}; [g.__setitem__(txt(a), g.get(txt(a), 0) + 1) for a, _ in v]; return min(g, key=lambda a: (-g[a], order(a))) if g else None
+    if not n: return None
+    if fn == "range": return n[-1] - n[0]
+    if fn in ("var", "stdevp"):
+        m = sum(n) / len(n); q = sum((a - m) ** 2 for a in n)
+        return q / (len(n) - 1) if fn == "var" and len(n) > 1 else Fraction(0) if fn == "var" else Fraction(math.sqrt(q / len(n)))
+    p = Fraction(50) if fn == "median" else Fraction(fn[1:]); return n[min(len(n) - 1, fl(p * len(n) / 100).numerator)]
+def near(a, b):
+    if isinstance(b, list): return a == b
+    if isinstance(b, Fraction) and not isinstance(a, str) and a is not None: return abs(Fraction(a) - b) <= max(abs(b) / 10**9, Fraction(1, 10**6) if b.denominator > 10**9 else 0)
+    return same(a, b)
+def differ(a, w):
+    if len(a["rows"]) != len(w): return f"{len(a['rows'])} rows, expected {len(w)}"
+    d = [(x, y) for x, y in zip(a["rows"], w) if len(x) != len(y) or not all(near(p, q) for p, q in zip(x, y))]
+    if d: return "\n".join(f"{x}\n{[q if isinstance(q, (str, list, type(None))) else float(q) for q in y]}" for x, y in d[:3])
+def assign(rows, name, g):
+    for x in rows: x[1][name] = settle(g(x))
+def calc(i):
+    q, f = expr(2); rows = [(b, dict(e), t, p) for b, e, t, p in (x for x in L if f(x))]; opt = (); blocked = False
+    def step():
+        nonlocal q, rows, blocked
+        k = r.random()
+        if k < .3: s, g = nexpr(); q += f" | eval a = {s}"; assign(rows, "a", g)
+        elif k < .6: s, g = sexpr(); s2, h = sexpr(1); q += f" | eval b = {s}, c = {s2}"; assign(rows, "b", g); assign(rows, "c", h)
+        elif k < .7: s, g = econd(); q += f" | where {s}"; rows = [x for x in rows if g(x) is True]
+        elif k < .8:
+            fd, rx = r.choice([("url", r"h(?P<b>\d+)\.example\.com(?P<c>/\w+)?"), ("_raw", r"user(?P<b>[0-9]{2})"), ("ip", r"(?P<user>\d+)$")])
+            q += f' | rex field={fd} "{rx}"'
+            for x in rows:
+                s = x[0].decode() if fd == "_raw" else x[1].get(fd); m = s is not None and re.search(rx, txt(s), re.A)
+                for n, v in (m.groupdict() if m else {}).items(): x[1][n] = settle(v) if v is not None else x[1].get(n)
+        elif k < .85: q += " | bin n span=500 as a"; assign(rows, "a", lambda x: None if x[1].get("n") is None or val(x[1]["n"]) is None else fl(val(x[1]["n"]) / 500) * 500)
+        elif k < .9:
+            q += " | rename user as who, ip as user"
+            for x in rows: x[1]["who"] = x[1].pop("user", None); x[1]["user"] = x[1].pop("ip", None)
+            q += " | rename user as ip, who as user"
+            for x in rows: x[1]["ip"] = x[1].pop("user"); x[1]["user"] = x[1].pop("who")
+        elif k < .95: q += " | fillnull value=zz user event"; [assign(rows, n, lambda x: x[1].get(n) if x[1].get(n) is not None else "zz") for n in ("user", "event")]
+        elif not blocked: blocked = True; n = r.choice([50, 5000]); q += f" | sort {n} -n"; h = [x for x in rows if x[1].get("n") is not None]; rows = (sorted(h, key=lambda x: rank(x[1]["n"]), reverse=True) + [x for x in rows if x[1].get("n") is None])[:n]
+    for _ in range(r.choice([1, 2, 3])): step()
+    k = r.random(); fs = r.sample(["a", "b", "c", "user", "status", "event", "n"], 3)
+    if k < .3: w = [[x[1].get(n) for n in fs] for x in rows]; return f"{q} | table {' '.join(fs)}", lambda a: differ(a, w), opt
+    if k < .5:
+        n = r.choice([1, 1, 3]); by = fs[:r.choice([1, 2])]; seen = {}; w = []
+        for x in rows:
+            t = tuple(None if x[1].get(b) is None else txt(x[1][b]) if isinstance(x[1][b], str) or x[1][b].denominator == 1 else x[1][b] for b in by)
+            if None not in t: seen[t] = seen.get(t, 0) + 1; w += [[x[1].get(b) for b in by] + [x[1].get("ip")]] if seen[t] <= n else []
+        return f"{q} | dedup {n if n > 1 else ''} {' '.join(by)} | table {' '.join(by)} ip", lambda a: differ(a, w), opt
+    s, g = econd(); by = fs[:r.choice([0, 1, 1, 2])]; fn = [(r.choice(["values", "list", "first", "last", "earliest", "latest", "mode", "range", "var", "stdevp", "median", "p95", "p99.9", "p0"]), r.choice(["a", "b", "n", "status", "user", "ip"])) for _ in range(3)]
+    fn = [("p50" if a in ("var", "stdevp") and b in "an" else a, b) for a, b in fn]; m = {}
+    if blocked: fn = [(a if a not in ("first", "last", "list") else "values", b) for a, b in fn]
+    for x in rows:
+        t = [x[1].get(b) for b in by]
+        if None not in t: m.setdefault(tuple((isinstance(settle(v), Fraction), settle(v)) if b in "abc" else (0, txt(v)) for b, v in zip(by, t)), (t, []))[1].append(x)
+    if not by and not m: m[()] = ([], [])
+    w = [[*t, sum(g(x) is True for x in v), *(more(a, b, v) for a, b in fn)] for t, v in sorted(m.values(), key=lambda y: [rank(v) for v in y[0]])]
+    return f"{q} | stats count(eval({s})) {' '.join(f'{a}({b}) as x{j}' for j, (a, b) in enumerate(fn))}" + (f" by {' '.join(by)}" if by else ""), lambda a: differ(a, w), opt
+def folded(i):
+    f = r.choice(["user", "ip", "host", "url", "event", "path", "ua"]); v = some(f); k = r.random(); m = "".join(r.choice([low(c), c.upper() if c.isascii() else c]) for c in v)
+    if k < .4 or "*" in v: q, g = f"{f}={q_(m)}", lambda x: f in x[1] and low(x[1][f]) == low(v)
+    elif k < .5: q, g = f"{f}!={q_(m)}", lambda x: f in x[1] and low(x[1][f]) != low(v)
+    elif k < .7: a = r.randrange(len(m) + 1); b = r.randrange(a, len(m) + 1); q, g = f"{f}={q_('*' + m[a:b] + '*')}", lambda x: f in x[1] and low(m[a:b]) in low(x[1][f])
+    else:
+        w = r.choice(["USER7", "Login", "NOTE", "alice", "iphone CPU", "kernel", "NOTE user3", "note*"][:7]); delim = r'[ \t,{}\[\]():=/?&;|<>"]'
+        rx = re.compile(rf"(?:^|{delim}){re.escape(w)}(?:$|{delim})".encode(), re.I); keys = re.compile(rb'"[^"]*":'); q, g = q_(w), lambda x: bool(rx.search(keys.sub(b'""  ', x[0])))
+        if " " in w: g = lambda x: w.lower().encode() + b" " in x[0].lower() + b" "
+    w = [[x[3]] for x in L if g(x)]
+    return f"{q} | table _pos", lambda a: differ(a, [[Fraction(p[0])] for p in w]), ("--ignore-case",)
+todo = [(folded if i % 10 == 9 else calc if i % 2 else case)(i) for i in range(rounds)]
 with ThreadPoolExecutor(4) as ex:
     bad = [e for e in ex.map(lambda c: one(c[0], STORES, c[1], c[2]), todo) if e]
 if bad: print(len(bad), "of", rounds, "differ"); print("\n\n".join(bad[:4])); sys.exit(1)
