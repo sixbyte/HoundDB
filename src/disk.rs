@@ -74,6 +74,14 @@ pub fn truncate(p: &Path, len: u64) {
     must(f.sync_all(), "sync", p);
     trace(|| Op::Sync(p.into()));
 }
+/// Bytes that can still be written to the file system that holds `p`. None: unknown.
+pub fn free(p: &Path) -> Option<u64> {
+    let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str())).ok()?;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c` is a valid C string, and `s` is only read after the call has filled it.
+    let s = unsafe { if libc::statvfs(c.as_ptr(), s.as_mut_ptr()) != 0 { return None } s.assume_init() };
+    Some(s.f_bavail as u64 * s.f_frsize as u64)
+}
 pub fn sync_dir(p: &Path) { must(File::open(p).and_then(|f| f.sync_all()), "sync dir", p); trace(|| Op::SyncDir(p.into())) }
 pub fn mkdir(p: &Path) { trace(|| Op::Mkdir(p.into())); must(std::fs::create_dir_all(p), "mkdir", p) }
 pub fn rename(a: &Path, b: &Path) { trace(|| Op::Rename(a.into(), b.into())); must(std::fs::rename(a, b), "rename", a) }

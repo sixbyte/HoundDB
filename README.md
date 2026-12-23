@@ -161,9 +161,23 @@ $H scrub  store [replica]           # check, and repair from a copy
 Receiving logs over TCP, in two terminals:
 
 ```sh
-$H serve store2 127.0.0.1:7000 [part_mb] [cell_mb] [max_age_s] [merge_fan]
+$H serve store2 127.0.0.1:7000 [part_mb] [cell_mb] [max_age_s] [merge_fan] --keep-days 90 --max-gb 500
 $H send  127.0.0.1:7000 1 data/signin.log                  # 1 = client id
 ```
+
+**Removing old logs.** Without these options nothing is ever removed. `serve` checks every few seconds; `expire` does it once, for a store that no server is using.
+
+| Option | Meaning |
+|---|---|
+| `--keep-days n` | remove a part when its newest line arrived more than `n` days ago |
+| `--max-gb n` | remove the oldest parts until the store is not larger than this |
+| `--guard file` | remove nothing from the position in this file on: a plain number, or JSON with `keep_from`. While the file cannot be read, nothing is removed |
+| `--min-free-gb n` | `serve`: refuse new data below this much free space. At least enough to store everything already acknowledged (251 MB with the default sizes) |
+| `--dry-run` | `expire`: only show what would be removed |
+
+Parts are removed whole, oldest first, by **arrival time** as told by the system clock, not by the time inside the lines. A guard wins over both limits, so a reader that stands still lets the store grow. Removal cannot be undone. Stores that had parts removed cannot be opened by older versions.
+
+**Full disk.** The server refuses new batches with status 2 and goes on by itself once there is space. Senders keep the batch and try again. Searches and the feed keep working. If something else uses up the last bytes, the server stops; nothing acknowledged is lost, and it has to be started again.
 
 Handing all lines on to another program, such as the correlation engine HoundTrace, in order and resumable at any position:
 
@@ -212,6 +226,7 @@ The 551 MB sign-in log received as 324 small parts (64 KB cells, to imitate a la
 | Test | Cases | Result |
 |---|---|---|
 | Simulated power loss, two thirds with a second failure during recovery, merges included | 10,000 | No acknowledged batch lost, duplicated or reordered; search and counts agree with the data |
+| The same while the oldest parts are removed | 2,000 | Nothing removed too early, no position changed |
 | Bit flips, truncated and deleted files, with and without merged parts | 9,000 | Every answer correct or flagged |
 | `kill -9` while two clients send | 48 | All data byte-identical |
 | Same power-loss test with one kind of sync removed on purpose | 4 kinds | Each one detected |
@@ -249,7 +264,7 @@ The 551 MB sign-in log received as 324 small parts (64 KB cells, to imitate a la
 - The receiver has no authentication or encryption. Keep it on localhost or behind a trusted proxy.
 - The feed has no authentication or encryption either, and it gives every log to whoever can connect.
 - Checksums detect accidents, not an attacker with write access. Use write-once storage for evidence.
-- Not detected: deleting the newest log while an older one still waits to be sealed, and removing exactly the last records of a log within about 50 ms of their arrival. Not tested: a full disk, failing hardware that lies about syncs.
+- Not detected: deleting the newest log while an older one still waits to be sealed, and removing exactly the last records of a log within about 50 ms of their arrival. Not tested: failing hardware that lies about syncs, and a disk with no free bytes at all.
 - Power loss is simulated from recorded operations, not by cutting power to a real machine.
 - The storage format is not stable yet. A new version may require rebuilding stores from the original logs.
 
@@ -399,6 +414,21 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 
 コマンドは上の [Usage](#usage) と同じです。
 `search` は、SPL風の言語で絞り込みと集計を行います。書き方と項目の定義は [docs/search.md](docs/search.md#日本語) にあります。
+
+**古いログの削除**：次の指定がなければ、何も消しません。`serve` は数秒ごとに確認します。`expire` は、サーバーが使っていないストアに対して1回だけ実行します。
+
+| 指定 | 意味 |
+|---|---|
+| `--keep-days n` | 最も新しい行の到着から `n` 日を過ぎたパートを消す |
+| `--max-gb n` | ストアがこの大きさ以下になるまで、古いパートから消す |
+| `--guard file` | ファイルに書かれた位置以降は消さない。数値だけ、または `keep_from` を含むJSON。ファイルを読めない間は何も消さない |
+| `--min-free-gb n` | `serve` 用。空き容量がこれを下回ると受信を拒否する。確認済みデータの変換に必要な量（標準設定で251MB）より小さくはならない |
+| `--dry-run` | `expire` 用。消える量だけを表示する |
+
+古い順に、パート単位で消します。基準は行の中の時刻ではなく、システム時計による**到着時刻**です。`--guard` は両方の上限より優先するため、読み手が止まっているとストアは大きくなり続けます。消したログは元に戻せません。パートを消したストアは、以前の版では開けません。
+
+**ディスク満杯**：サーバーは新しいデータを状態コード2で拒否し、空きができると自動で受信を再開します。送信側はデータを保持して再送します。検索と配信は続きます。別のプログラムが残りの容量を使い切った場合、サーバーは停止します。確認済みのデータは失われませんが、再起動が必要です。
+
 `feed` は、相関エンジンHoundTraceなど、別のプログラムに全行を順番どおりに渡す配信口です。任意の位置から続きを読めます。仕様は [docs/feed.md](docs/feed.md#日本語) にあります。
 `pip install duckdb xxhash && bench/run.sh` で、試験と比較を再実行できます。
 終了コード2は、保存データの破損により結果が不完全であることを示します。
@@ -430,6 +460,7 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 | 試験 | 件数 | 結果 |
 |---|---|---|
 | 停電の模擬（3分の2は復旧中の再障害、統合中の障害も含む） | 10,000 | 確認済みデータの欠落、重複、順序違いなし。検索と件数もデータと一致 |
+| 同じ試験を、古いパートの削除中に実施 | 2,000 | 早すぎる削除も、位置のずれもなし |
 | ビット反転、ファイルの切断・削除（統合の有無の両方） | 9,000 | すべて正しい結果を返すか、破損を報告 |
 | 2つの送信元から受信中に `kill -9` | 48 | 全データが1バイト単位で一致 |
 | ディスクへの確定処理を1種類ずつ抜いた停電試験 | 4種類 | すべて検出 |
@@ -467,7 +498,7 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 - 受信口に認証と暗号化はありません。localhostか、信頼できるプロキシの内側で使ってください。
 - 配信口（`feed`）にも認証と暗号化はなく、接続できる相手は全ログを読めます。
 - チェックサムは事故を検出しますが、書き込み権限を持つ攻撃者は防げません。証拠には書き換え不可のストレージを使ってください。
-- 検出できないもの：古いログの変換待ち中に最新ログだけを削除した場合と、受信後約50ミリ秒以内に末尾の記録だけが消えた場合。未試験：ディスク満杯、確定を偽るハードウェア。
+- 検出できないもの：古いログの変換待ち中に最新ログだけを削除した場合と、受信後約50ミリ秒以内に末尾の記録だけが消えた場合。未試験：確定を偽るハードウェアと、空きが完全に0バイトのディスク。
 - 停電は記録した操作から模擬したもので、実機の電源を切った試験ではありません。
 - 保存形式はまだ固まっていません。版が変わると、元のログからストアを作り直す必要が生じる場合があります。
 

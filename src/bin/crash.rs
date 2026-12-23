@@ -5,6 +5,7 @@
 //! with what clients were told. `skip` removes one kind of sync from the record (wal, dir, part, manifest)
 //! to show that the test would notice a missing one.
 //! A feed reader follows the store until the cut: nothing it was given may be lost or change place afterwards.
+//! `crash expire <states> <seed>`: the same as `power`, while the oldest parts are removed.
 //! `crash rot <flips> <seed>`: damage one place at a time; every answer must be right or flagged.
 use hounddb::{db::*, disk::{self, Op}, feed, server};
 use std::{collections::{BTreeMap, HashMap}, net::TcpListener, panic, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
@@ -133,14 +134,21 @@ fn run(root: &Path, clients: &[Vec<Vec<u8>>], cfg: &server::Cfg, settle: bool) {
     h.join().unwrap();
 }
 /// The start-up path of the server: repair the log, then seal everything that was received.
-fn recover(root: &Path, cell: usize) -> Result<BTreeMap<u64, u64>, String> {
+fn recover(root: &Path, cell: usize, keep: &Keep) -> Result<BTreeMap<u64, u64>, String> {
     let mut w = Writer::open(root, cell)?;
     let (old, last) = w.recover()?;
     for n in old { w.seal(n)?; }
+    if keep.any() {
+        // Join first, so that joined parts are removed as well.
+        if let Some(src) = w.merge_plan(2, &Keep::default()) { let p = merge_parts(root, &src, &w.merge_name())?; w.install(&src, Some(p)) }
+        w.expire(keep, now_ms(), false)?;
+    }
     if w.man.clients != last { return Err("client positions differ".into()) }
     Ok(last)
 }
 /// Every client's data must be batches 1..=m, complete, in order, once, with m >= what was acknowledged.
+/// If old parts were removed, the first batches may be missing, but only whole ones and never behind `GUARD`.
+const GUARD: u64 = 1_500_000;
 fn check(root: &Path, clients: &[Vec<Vec<u8>>], acked: &HashMap<u64, u64>, pos: Option<&BTreeMap<u64, u64>>) -> Result<(), String> {
     let db = Db::open(root)?;
     let mut all = vec![];
@@ -168,6 +176,16 @@ fn check(root: &Path, clients: &[Vec<Vec<u8>>], acked: &HashMap<u64, u64>, pos: 
     }
     for (i, c) in clients.iter().enumerate() {
         let (mut p, mut m) = (0, 0);
+        if db.man.start > 0 {
+            if db.man.start > GUARD { return Err("removed more than allowed".into()) }
+            // Nothing of this client may be left. Then only its stored position can be compared.
+            if got[i].is_empty() {
+                let (x, a) = (pos.and_then(|x| x.get(&(i as u64 + 1))).copied().unwrap_or(0), acked.get(&(i as u64 + 1)).copied().unwrap_or(0));
+                if pos.is_some() && x < a { return Err(format!("client {}: {a} acknowledged, position {x}", i + 1)) }
+                continue;
+            }
+            m = c.iter().position(|b| got[i].starts_with(b)).ok_or("does not begin with a whole batch")?;
+        }
         while p < got[i].len() { let b = c.get(m).ok_or("more data than sent")?; if !got[i][p..].starts_with(b) { return Err(format!("client {} differs after batch {m}", i + 1)) } p += b.len(); m += 1 }
         let a = acked.get(&(i as u64 + 1)).copied().unwrap_or(0);
         if (m as u64) < a { return Err(format!("client {}: {a} acknowledged, {m} stored", i + 1)) }
@@ -190,14 +208,20 @@ fn read_feed(root: &Path, from: u64) -> (Vec<u8>, Option<feed::Stop>) {
 }
 /// What a reader got before the failure must still be the beginning of the stream, and the rest must follow
 /// from any line on.
-fn check_feed(root: &Path, before: &[u8], r: &mut R) -> Result<(), String> {
+fn check_feed(root: &Path, first: u64, before: &[u8], r: &mut R) -> Result<(), String> {
     let mut all = vec![];
-    Db::open(root)?.dump(|b| all.extend_from_slice(b));
-    if !all.starts_with(before) { return Err(format!("feed handed out {} bytes that did not survive", before.len())) }
-    let at = memchr::memrchr(b'\n', &all[..r.n(all.len())]).map_or(0, |x| x + 1);
-    for p in [0, before.len(), at] {
+    let db = Db::open(root)?;
+    db.dump(|b| all.extend_from_slice(b));
+    // Compare what both have. The start may have moved on, but what was handed out must not end behind the store.
+    let (first, start) = (first as usize, db.man.start as usize);
+    let end = first + before.len();
+    let same = if start >= end { start == first || start <= GUARD as usize } else { let s = start.max(first); all[s - start..].starts_with(&before[s - first..]) };
+    if !same || end > start + all.len() { return Err(format!("feed handed out {} bytes that did not survive", before.len())) }
+    if start > 0 && !matches!(read_feed(root, 0), (b, Some(e)) if b.is_empty() && e.code == feed::EXPIRED && e.next == start as u64) { return Err("a removed position was not refused".into()) }
+    let at = start + memchr::memrchr(b'\n', &all[..r.n(all.len())]).map_or(0, |x| x + 1);
+    for p in [start, end.max(start), at] {
         let (got, e) = read_feed(root, p as u64);
-        if e.is_some() || got != all[p..] { return Err(format!("feed from {p} differs: {} bytes instead of {}, {e:?}", got.len(), all.len() - p)) }
+        if e.is_some() || got != all[p - start..] { return Err(format!("feed from {p} differs: {} bytes instead of {}, {e:?}", got.len(), all.len() + start - p)) }
     }
     Ok(())
 }
@@ -207,12 +231,15 @@ fn acked(ops: &[Op]) -> HashMap<u64, u64> {
     m
 }
 
-fn power(states: usize, seed: u64, skip: Option<&str>) {
+fn power(states: usize, seed: u64, skip: Option<&str>, expire: bool) {
     let root = std::env::temp_dir().join(format!("hounddb-crash-{}", std::process::id())).join("db");
     std::fs::create_dir_all(root.parent().unwrap()).unwrap();
     let mut r = R(seed);
     let clients: Vec<Vec<Vec<u8>>> = (1..=3).map(|c| (1..=120).map(|s| batch(c, s, &mut r)).collect()).collect();
-    let cfg = server::Cfg { part: 400_000, cell: 100_000, age: Duration::from_millis(200), fan: 3 };
+    let guard = root.with_file_name("guard");
+    std::fs::write(&guard, format!("{{\"keep_from\": {GUARD}}}")).unwrap();
+    let keep = if expire { Keep { bytes: Some(100_000), guard: Some(guard), ..Default::default() } } else { Keep::default() };
+    let cfg = server::Cfg { keep: keep.clone(), part: 400_000, cell: 100_000, age: Duration::from_millis(200), fan: 3, ..Default::default() };
     disk::trace_start();
     run(&root, &clients, &cfg, true);
     let mut ops = disk::trace_stop();
@@ -227,6 +254,7 @@ fn power(states: usize, seed: u64, skip: Option<&str>) {
     let merges = ops.iter().filter(|o| matches!(o, Op::Mkdir(p) if p.file_name().unwrap().to_string_lossy().starts_with("merge-"))).count();
     let parts = ops.iter().filter(|o| matches!(o, Op::Rename(..))).count() / 2;
     let (mut fail, mut kinds, mut first, mut fed) = (0, [0usize; 3], String::new(), 0);
+    let mut moved = 0;
     for i in 0..states {
         // Cut anywhere, including right between two operations of a commit.
         let cut = r.n(ops.len() + 1);
@@ -238,7 +266,9 @@ fn power(states: usize, seed: u64, skip: Option<&str>) {
         let res = panic::catch_unwind(panic::AssertUnwindSafe(|| -> Result<(), String> {
             // A reader follows the live store up to the moment of the failure.
             sim.killed(&root);
-            let before = if Manifest::load(&root)?.is_some() { read_feed(&root, 0) } else { Default::default() };
+            let first = Manifest::load(&root)?.map(|m| m.start);
+            moved += first.is_some_and(|x| x > 0) as usize;
+            let before = first.map_or_else(Default::default, |s| read_feed(&root, s));
             if let Some(e) = before.1 { return Err(format!("feed: {e:?}")) }
             fed += !before.0.is_empty() as usize;
             if kind == 0 { sim.power(&root, &mut r) } else {
@@ -256,7 +286,7 @@ fn power(states: usize, seed: u64, skip: Option<&str>) {
                     sim.durable = sim.now.clone();
                 }
                 disk::trace_start();
-                let x = recover(&root, cfg.cell);
+                let x = recover(&root, cfg.cell, &keep);
                 let o2 = disk::trace_stop();
                 x?;
                 o2[..r.n(o2.len() + 1)].iter().for_each(|o| sim.apply(o));
@@ -264,16 +294,16 @@ fn power(states: usize, seed: u64, skip: Option<&str>) {
             }
             let any = Manifest::load(&root)?.is_some();
             if any { check(&root, &clients, &a, None).map_err(|e| format!("before recovery: {e}"))? }
-            let pos = recover(&root, cfg.cell)?;
+            let pos = recover(&root, cfg.cell, &keep)?;
             check(&root, &clients, &a, Some(&pos))?;
-            check_feed(&root, &before.0, &mut r)
+            check_feed(&root, first.unwrap_or(0), &before.0, &mut r)
         }));
         disk::trace_stop();
         let e = match res { Ok(Ok(())) => continue, Ok(Err(e)) => e, Err(_) => "panic".into() };
         fail += 1;
         if first.is_empty() { first = format!("state {i}, cut {cut}/{}, kind {kind}: {e}", ops.len()) }
     }
-    println!("power loss{}: operations={} commits={parts} merges={merges} states={states} (single={}, kill+power={}, power+power={}) feeds={fed} failures={fail}{}", skip.map_or(String::new(), |s| format!(" with {s} syncs removed")), ops.len(), kinds[0], kinds[1], kinds[2], if fail > 0 { format!(" first: {first}") } else { String::new() });
+    println!("power loss{}: operations={} commits={parts} merges={merges} states={states} (single={}, kill+power={}, power+power={}) feeds={fed}{} failures={fail}{}", skip.map_or(String::new(), |s| format!(" with {s} syncs removed")), ops.len(), kinds[0], kinds[1], kinds[2], if expire { format!(" start moved={moved}") } else { String::new() }, if fail > 0 { format!(" first: {first}") } else { String::new() });
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
     if (fail > 0) != skip.is_some() { std::process::exit(1) }
 }
@@ -284,7 +314,7 @@ fn rot(flips: usize, seed: u64, fan: usize) {
     std::fs::create_dir_all(&base).unwrap();
     let mut r = R(seed);
     let clients: Vec<Vec<Vec<u8>>> = (1..=2).map(|c| (1..=150).map(|s| batch(c, s, &mut r)).collect()).collect();
-    run(&root, &clients, &server::Cfg { part: 600_000, cell: 100_000, age: Duration::from_secs(60), fan }, true);
+    run(&root, &clients, &server::Cfg { part: 600_000, cell: 100_000, age: Duration::from_secs(60), fan, ..Default::default() }, true);
     // Leave some data in the receive log.
     let tokens = ["c1-3-0-", "c2-149-1-"].iter().map(|p| { let l = clients.iter().flatten().flat_map(|b| b.split(|&c| c == b'\n')).find(|l| memchr::memmem::find(l, p.as_bytes()).is_some()).unwrap(); let a = memchr::memmem::find(l, p.as_bytes()).unwrap(); l[a..a + memchr::memchr(b'"', &l[a..]).unwrap()].to_vec() }).chain([b"New-InboxRule".to_vec(), b"absent-token".to_vec()]).collect::<Vec<_>>();
     type Ans = (Vec<u8>, Vec<Vec<Vec<u8>>>, u64);
@@ -346,8 +376,9 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let n = |i: usize, d: u64| a.get(i).map_or(d, |x| x.parse().unwrap());
     match a.get(1).map(|s| s.as_str()) {
-        Some("power") => power(n(2, 1000) as usize, n(3, 1), a.get(4).map(|s| s.as_str())),
+        Some("power") => power(n(2, 1000) as usize, n(3, 1), a.get(4).map(|s| s.as_str()), false),
+        Some("expire") => power(n(2, 1000) as usize, n(3, 1), a.get(4).map(|s| s.as_str()), true),
         Some("rot") => rot(n(2, 1000) as usize, n(3, 1), n(4, 0) as usize),
-        _ => eprintln!("usage: crash power <states> <seed> [wal|dir|part|manifest] | crash rot <cases> <seed> [merge_fan]"),
+        _ => eprintln!("usage: crash power|expire <states> <seed> [wal|dir|part|manifest] | crash rot <cases> <seed> [merge_fan]"),
     }
 }

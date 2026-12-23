@@ -11,7 +11,8 @@ BAD=$(printf 'bad0%.0s' {1..16})
 echo "== crash tests"
 ./target/release/crash power 2000 1 2>/dev/null; ./target/release/crash rot 1500 1 2>/dev/null; ./target/release/crash rot 1500 1 3 2>/dev/null
 for k in wal dir part manifest; do ./target/release/crash power 200 1 $k 2>/dev/null; done
-python3 tests/kill.py 1
+./target/release/crash expire 1000 1 2>/dev/null
+python3 tests/kill.py 1; python3 tests/expire.py 1
 echo "== feed"; python3 tests/feed.py 1
 echo "== receiving"; python3 bench/receive.py
 echo "== boundaries"; python3 tests/boundary.py; python3 tests/order.py

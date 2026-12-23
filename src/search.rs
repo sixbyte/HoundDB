@@ -1193,7 +1193,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
     let (p0, p1) = positions(&filter);
     let needs_pos = names.v.iter().any(|n| n == "_pos") || shown.iter().any(|n| n == "_pos");
     let builtin = o.defs.time.is_none();
-    let mut start = 0;
+    let mut start = db.man.start;
     for (i, part) in db.man.parts.iter().enumerate() {
         let (from, to) = (start, start + part.stream_len());
         start = to;
