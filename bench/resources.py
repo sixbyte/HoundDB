@@ -15,13 +15,10 @@ COL = "{time:'TIMESTAMP',event:'VARCHAR',user:'VARCHAR',session:'UUID',ip:'VARCH
 COPY = f"COPY (SELECT * FROM read_json('data/signin.log',format='newline_delimited',columns={COL})) TO 'pq/tmp.parquet' (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 3, PARQUET_VERSION V2, ROW_GROUP_SIZE 40960)"
 PROXY = r"""COPY (SELECT p.ts::TIMESTAMP ts, p.ip, p.usr, p.method, p.host, p.path, p.status::USMALLINT status, p.bytes::UINTEGER bytes, p.dur::UINTEGER dur, p.ua, p.hash, p.cat FROM (SELECT regexp_extract(l, '^(\S+)Z (\S+) (\S+) (\S+) https://([^/ ]+)(\S*) (\d+) (\d+) (\d+) "([^"]*)" (\S+) (\S+)$', ['ts','ip','usr','method','host','path','status','bytes','dur','ua','hash','cat']) p FROM read_csv('data/proxy.log', columns={l:'VARCHAR'}, delim='\x01', quote='', escape='', header=false, auto_detect=false))) TO 'pq/tmp.parquet' (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 3, PARQUET_VERSION V2, ROW_GROUP_SIZE 40960)"""
 S = "pq/signin_V2_40960_3.parquet"; P = "pq/proxy_V2_40960_3.parquet"
-sys.path.insert(0, "bench")
-HUNT = open("bench/parquet.py").read().split('HUNT = """')[1].split('"""')[0].format(f=S)
 m("python only", [PY, "-c", "pass"]); m("duckdb idle (python binding)", d("SELECT 1"))
 m("hounddb ingest signin", [R, "ingest", "data/signin.log", "db/tmp"]); m("duckdb ingest signin", d(COPY)); m("duckdb ingest signin, limit 256MB", d(COPY, "256MB"))
 m("hounddb ingest proxy", [R, "ingest", "data/proxy.log", "db/tmp"]); m("duckdb ingest proxy", d(PROXY))
-# hounddb repeats each query 11 times per process, so the CPU column covers 11 runs (hunt: 22)
+# hounddb repeats each query 11 times per process, so the CPU column covers 11 runs
 m("hounddb find ip (x11)", [R, "find", "db/signin", "198.51.100.77"]); m("duckdb find ip (x1)", d(f"SELECT * FROM '{S}' WHERE ip='198.51.100.77'"))
 m("hounddb find domain (x11)", [R, "find", "db/proxy", "cdn-update-check.badsite.test"]); m("duckdb find domain (x1)", d(f"SELECT * FROM '{P}' WHERE host='cdn-update-check.badsite.test'"))
 m("hounddb find proxy user (x11)", [R, "find", "db/proxy", "u00042"]); m("duckdb find proxy user (x1)", d(f"SELECT * FROM '{P}' WHERE usr='u00042'"))
-m("hounddb hunt (x22)", [R, "hunt", "db/signin"]); m("duckdb hunt (x1)", d(HUNT))

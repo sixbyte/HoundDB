@@ -1,5 +1,5 @@
 //! A store directory: immutable parts, the receive log, and the manifest that defines what exists.
-use crate::{codec::*, disk::{self, guard, F}, store::{self, Built, Store}, timeline as tl, wal};
+use crate::{codec::*, disk::{self, guard, F}, store::{self, Built, Store}, wal};
 use std::{collections::BTreeMap, fs::File, io::{Read, Write}, path::{Path, PathBuf}};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -22,8 +22,6 @@ pub struct Manifest {
     pub receiving: bool,
     /// Highest batch per client contained in `parts`; used to discard resent batches.
     pub clients: BTreeMap<u64, u64>,
-    /// Correlation state as of `next_wal`.
-    pub live: Option<FileRef>,
     pub parts: Vec<Part>,
 }
 fn put_ref(o: &mut Vec<u8>, f: &FileRef) { put_bytes(o, f.0.as_bytes()); put_var(o, f.1); o.extend_from_slice(&f.2) }
@@ -37,8 +35,7 @@ impl Manifest {
         let mut o = MAGIC.to_vec();
         [FORMAT, self.gen, self.seed, self.next_wal, self.receiving as u64, self.clients.len() as u64].iter().for_each(|&x| put_var(&mut o, x));
         for (c, s) in &self.clients { put_var(&mut o, *c); put_var(&mut o, *s) }
-        o.push(self.live.is_some() as u8);
-        if let Some(f) = &self.live { put_ref(&mut o, f) }
+        o.push(0); // reserved: earlier builds stored a reference to correlation state here
         put_var(&mut o, self.parts.len() as u64);
         for p in &self.parts {
             put_bytes(&mut o, p.name.as_bytes()); put_var(&mut o, p.raw); put_var(&mut o, p.rows); o.push(p.open_end as u8); put_var(&mut o, p.files.len() as u64);
@@ -57,13 +54,13 @@ impl Manifest {
         let receiving = get_var(b, p) == 1;
         let clients = (0..get_var(b, p)).map(|_| (get_var(b, p), get_var(b, p))).collect();
         *p += 1;
-        let live = (b[*p - 1] == 1).then(|| get_ref(b, p));
+        if b[*p - 1] == 1 { get_ref(b, p); }
         let parts = (0..get_var(b, p)).map(|_| {
             let (name, raw, rows) = (String::from_utf8(get_bytes(b, p).to_vec()).unwrap(), get_var(b, p), get_var(b, p));
             *p += 1;
             Part { name, raw, rows, open_end: b[*p - 1] == 1, skip_merge: false, files: (0..get_var(b, p)).map(|_| get_ref(b, p)).collect() }
         }).collect();
-        Ok(Manifest { gen, seed, next_wal, receiving, clients, live, parts })
+        Ok(Manifest { gen, seed, next_wal, receiving, clients, parts })
     }
     /// The newest generation counts. It is written twice; if both copies are damaged we stop
     /// rather than fall back to an older generation and silently lose data.
@@ -109,18 +106,7 @@ impl Read for Payload<'_> {
     }
 }
 
-fn rebuild_live(dir: &Path, m: &Manifest) -> Result<tl::Live, String> {
-    guard(|| {
-        let ps: Vec<_> = m.parts.iter().map(|p| Store::open(&dir.join(&p.name), &p.files)).collect();
-        let (mut src, mut dirs) = (vec![], vec![]);
-        for (i, p) in ps.iter().enumerate() { for (o, d) in p.timeline() { src.push((i, o)); dirs.push(d) } }
-        let mut l = tl::replay(&dirs, None, |s, o, n| ps[src[s].0].read_timeline(src[s].1 + o, n)).0;
-        tl::expire(&mut l);
-        l
-    })
-}
-
-pub struct Writer { pub dir: PathBuf, pub man: Manifest, live: tl::Live, cell: usize, _lock: File }
+pub struct Writer { pub dir: PathBuf, pub man: Manifest, cell: usize, _lock: File }
 impl Writer {
     /// Take the writer lock and remove whatever an interrupted run left behind.
     pub fn open(dir: &Path, cell: usize) -> Result<Writer, String> {
@@ -132,26 +118,12 @@ impl Writer {
         lock.try_lock().map_err(|_| "another process is writing to this store".to_string())?;
         let man = Manifest::load(dir)?;
         let fresh = man.is_none();
-        let mut w = Writer { dir: dir.into(), man: man.unwrap_or_default(), live: Default::default(), cell, _lock: lock };
+        let mut w = Writer { dir: dir.into(), man: man.unwrap_or_default(), cell, _lock: lock };
         if fresh {
             let mut s = [0u8; 8];
             File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut s)).map_err(|e| e.to_string())?;
             w.man.seed = u64::from_le_bytes(s);
             w.commit();
-        }
-        if let Some(f) = &w.man.live {
-            match std::fs::read(dir.join(&f.0)).ok().filter(|b| store::sha256(b) == f.2) {
-                Some(b) => {
-                    let mut p = 0;
-                    let raw = get_var(&b, &mut p) as usize;
-                    w.live = tl::read_live(&unpack(b[p..].to_vec(), raw));
-                }
-                // The state is derived data: rebuild it from the timelines rather than refuse to receive.
-                None => match rebuild_live(dir, &w.man) {
-                    Ok(l) => { eprintln!("{} was damaged; correlation state rebuilt from {} parts", f.0, w.man.parts.len()); w.live = l }
-                    Err(e) => eprintln!("warning: correlation state lost, starting empty: {e}"),
-                },
-            }
         }
         // If the last run was killed, its final rename may be visible but not yet durable.
         // Make it durable before deleting anything it replaced.
@@ -164,7 +136,7 @@ impl Writer {
     fn clean(&self, startup: bool) {
         for n in list(&self.dir) {
             let keep = n == "LOCK" || n.starts_with(&format!("MANIFEST-{:016x}.", self.man.gen)) && !n.ends_with(".tmp")
-                || self.man.parts.iter().any(|p| p.name == n) || self.man.live.as_ref().is_some_and(|l| l.0 == n)
+                || self.man.parts.iter().any(|p| p.name == n)
                 || n.strip_prefix("wal-").and_then(|x| u64::from_str_radix(x, 16).ok()).is_some_and(|x| x >= self.man.next_wal);
             let ours = ["MANIFEST-", "part-", "live-", "wal-"].iter().any(|p| n.starts_with(p));
             if (ours || startup && n.starts_with("merge-")) && !keep { disk::remove(&self.dir.join(&n)) }
@@ -185,16 +157,7 @@ impl Writer {
     }
     fn add(&mut self, input: impl Read, verbose: bool) -> Built {
         let name = format!("part-{:016x}", self.man.gen + 1);
-        let b = store::build(input, &self.dir.join(&name), self.cell, self.man.seed, &mut self.live, verbose);
-        let raw = tl::write_live(&self.live);
-        let ln = format!("live-{:016x}", self.man.gen + 1);
-        let mut f = F::create(&self.dir.join(&ln), true);
-        let mut h = vec![];
-        put_var(&mut h, raw.len() as u64);
-        h.extend(pack(&raw));
-        f.write_all(&h).unwrap();
-        let (z, s) = f.finish();
-        self.man.live = Some((ln, z, s));
+        let b = store::build(input, &self.dir.join(&name), self.cell, self.man.seed, verbose);
         self.man.parts.push(Part { name, raw: b.raw, rows: b.rows, open_end: b.open_end, skip_merge: false, files: b.files.clone() });
         b
     }
@@ -202,7 +165,7 @@ impl Writer {
     pub fn start_receiving(&mut self) { if !self.man.receiving { self.man.receiving = true; self.commit(); self.clean(false) } }
     /// The smallest run of adjacent parts worth joining: at least `fan` of them, together at least
     /// `fan`/2 times the largest, so that big parts are not rewritten for a few small ones.
-    /// Order matters for correlation and for `dump`, so only neighbours are joined.
+    /// Order matters for the feed and for `dump`, so only neighbours are joined.
     pub fn merge_plan(&self, fan: usize) -> Option<Vec<Part>> {
         let ps = &self.man.parts;
         let mut best: Option<(u64, usize, usize)> = None;
@@ -272,7 +235,7 @@ impl Writer {
         let p = self.dir.join(wal::name(n));
         let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", wal::name(n)))?;
         let (recs, _) = wal::scan(&b, self.man.seed, false).map_err(|e| format!("{}: {e}", wal::name(n)))?;
-        let mut out = Built { raw: 0, rows: 0, open_end: false, files: vec![], alerts: vec![] };
+        let mut out = Built { raw: 0, rows: 0, open_end: false, files: vec![] };
         if !recs.is_empty() {
             for r in &recs { self.man.clients.insert(r.client, r.seq); }
             out = self.add(Payload { recs: recs.into_iter(), cur: &[] }, false);
@@ -364,33 +327,6 @@ impl Db {
         for t in &self.tail { n += t.split(|&c| c == b'\n').filter(|l| store::line_key_is(l, key, val)).count() as u64 }
         (n, o, bad)
     }
-    /// Correlation needs every segment, so damage is an error instead of a partial answer.
-    pub fn hunt(&self, kind: Option<u8>) -> Result<(Vec<(String, tl::Verdict)>, usize), String> {
-        if let Some(e) = self.damaged().first() { return Err(e.clone()) }
-        guard(|| {
-            let (mut src, mut dirs, mut mem) = (vec![], vec![], vec![]);
-            let ps: Vec<_> = self.ok().collect();
-            for (i, p) in ps.iter().enumerate() { for (o, d) in p.timeline() { src.push((i, o)); dirs.push(d) } }
-            for t in &self.tail {
-                let (mut ids, mut ev, mut m) = (vec![], vec![], std::collections::HashMap::new());
-                for (id, mut e) in t.split(|&c| c == b'\n').filter_map(store::line_event) {
-                    e.sess = *m.entry(id).or_insert_with(|| { ids.push(id); ids.len() as u32 - 1 });
-                    e.row = ev.len() as u32;
-                    ev.push(e);
-                }
-                if ev.is_empty() { continue }
-                let (d, i) = tl::build(&ids, &ev);
-                src.push((usize::MAX, mem.len() as u64));
-                dirs.push(tl::Dir::parse(&i));
-                mem.push(d);
-            }
-            let (v, n) = tl::hunt(&dirs, kind, |s, o, l| match src[s] {
-                (usize::MAX, k) => mem[k as usize][o as usize..o as usize + l].to_vec(),
-                (i, base) => ps[i].read_timeline(base + o, l),
-            });
-            (v.into_iter().map(|(id, x)| (String::from_utf8(decode_plain(Ty::Uuid, 0, &id, 1).buf).unwrap(), x)).collect(), n)
-        })
-    }
 }
 
 /// Compare every file with the manifest. With a replica, replace damaged files by verified copies.
@@ -399,7 +335,7 @@ pub fn scrub(dir: &Path, replica: Option<&Path>) -> Result<(usize, Vec<String>, 
     lock.try_lock().map_err(|_| "another process is writing to this store".to_string())?;
     let m = Manifest::load(dir)?.ok_or("not a store")?;
     let (mut n, mut fixed, mut bad) = (0, vec![], vec![]);
-    let mut todo: Vec<(PathBuf, &FileRef)> = m.live.iter().map(|f| (PathBuf::from(&f.0), f)).collect();
+    let mut todo: Vec<(PathBuf, &FileRef)> = vec![];
     for p in &m.parts { todo.extend(p.files.iter().map(|f| (Path::new(&p.name).join(&f.0), f))) }
     let good = |p: &Path, f: &FileRef| std::fs::read(p).ok().filter(|b| b.len() as u64 == f.1 && store::sha256(b) == f.2);
     for (p, f) in todo {

@@ -28,11 +28,6 @@ def run(name, sql, n=11):
     for _ in range(n + 1): t = time.perf_counter(); c.execute(sql).fetchall(); warm.append(time.perf_counter() - t)
     print(f"{name}: rows={len(r)} fresh={st.median(fresh)*1e3:.2f}ms warm={st.median(warm[1:])*1e3:.2f}ms bytes={by}" + (f" value={r[0][0]}" if len(r) == 1 else ""))
     return r
-HUNT = """WITH e AS (SELECT session s, time t, event k, asn a, result r FROM '{f}'),
- s1 AS (SELECT s, min(t) t1, arg_min(a, t) a1 FROM e WHERE k='SignIn' AND r='success' GROUP BY s),
- s2 AS (SELECT e.s, min(t) t2, arg_min(a, t) a2 FROM e JOIN s1 USING(s) WHERE t > t1 AND a <> a1 GROUP BY e.s),
- s3 AS (SELECT e.s, min(t) t3, any_value(a2) a2 FROM e JOIN s2 USING(s) WHERE k='New-InboxRule' AND a = a2 AND t >= t2 GROUP BY e.s)
- SELECT e.s::VARCHAR FROM e JOIN s3 USING(s) WHERE k='MailSend' AND a = a2 AND t >= t3 AND t <= t3 + INTERVAL 1 DAY GROUP BY e.s HAVING count(*) >= 20"""
 for rg in (40960, 122880):
     s, p = f"pq/signin_V2_{rg}_3.parquet", f"pq/proxy_V2_{rg}_3.parquet"
     print("--- row group", rg)
@@ -41,6 +36,3 @@ for rg in (40960, 122880):
         "domain": f"SELECT * FROM '{p}' WHERE host='cdn-update-check.badsite.test'", "sha256": f"SELECT * FROM '{p}' WHERE hash='{'bad0'*16}'",
         "proxy user": f"SELECT * FROM '{p}' WHERE usr='u00042'", "absent domain": f"SELECT * FROM '{p}' WHERE host='nothere.invalid'",
         "count": f"SELECT count(*) FROM '{s}' WHERE event='New-InboxRule'"}.items(): run(n, q)
-    r = run("hunt", HUNT.format(f=s))
-mine = {l.split("\t")[0] for l in open("db/verdicts.tsv") if "Alert" in l}
-print("hunt sets equal:", mine == {x[0] for x in r}, len(mine))

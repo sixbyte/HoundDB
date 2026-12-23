@@ -1,4 +1,4 @@
-use hounddb::{db::*, feed, server, timeline};
+use hounddb::{db::*, feed, server};
 use std::{io::Write, path::Path, sync::{atomic::AtomicBool, Arc}, time::{Duration, Instant}};
 
 fn die(e: impl std::fmt::Display) -> ! { eprintln!("error: {e}"); std::process::exit(1) }
@@ -27,7 +27,7 @@ fn main() {
         (Some("ingest"), 4..) => { Writer::open(Path::new(&a[3]), (num(4, 16.0) * 1048576.0) as usize).unwrap_or_else(|e| die(e)).ingest(Path::new(&a[2])).unwrap_or_else(|e| die(e)); }
         (Some("serve"), 4..) => {
             let l = std::net::TcpListener::bind(&a[3]).unwrap_or_else(|e| die(e));
-            let cfg = server::Cfg { part: (num(4, 128.0) * 1048576.0) as u64, cell: (num(5, 16.0) * 1048576.0) as usize, age: Duration::from_secs_f64(num(6, 60.0)), fan: num(7, 8.0) as usize, verbose: true };
+            let cfg = server::Cfg { part: (num(4, 128.0) * 1048576.0) as u64, cell: (num(5, 16.0) * 1048576.0) as usize, age: Duration::from_secs_f64(num(6, 60.0)), fan: num(7, 8.0) as usize };
             server::serve(Path::new(&a[2]), l, cfg, Arc::new(AtomicBool::new(false))).unwrap_or_else(|e| die(e));
         }
         (Some("send"), 5..) => {
@@ -84,13 +84,6 @@ fn main() {
             println!("count {}={}: {n} cells_opened={o} {s}", a[3], a[4]);
             report(&bad);
         }
-        (Some("hunt"), 3..) => for (n, k) in [("full scan", None), ("rarest first", Some(timeline::RULE))] {
-            let (r, s) = bench(&a[2], |s| s.hunt(k));
-            let (v, b) = r.unwrap_or_else(|e| { eprintln!("DAMAGED: {e}"); std::process::exit(2) });
-            let al = v.iter().filter(|x| x.1 == timeline::Verdict::Alert).count();
-            println!("hunt ({n}): alert={al} review={} blocks={b} {s}", v.len() - al);
-            if k.is_none() { if let Ok(p) = std::env::var("OUT") { std::fs::write(p, v.iter().map(|(i, x)| format!("{i}\t{x:?}\n")).collect::<String>()).unwrap_or_else(|e| die(e)) } }
-        },
         (Some("scrub"), 3..) => {
             let (n, fixed, bad) = scrub(Path::new(&a[2]), a.get(3).map(Path::new)).unwrap_or_else(|e| die(e));
             println!("scrub: files={n} repaired={} damaged={}", fixed.len(), bad.len());
@@ -122,7 +115,7 @@ fn main() {
   feed   <store> <addr>                                  offer all durable lines, in order, to other programs
   tail   <addr> [position|end] [store_id]                print a feed from a position on and keep following it
   merge  <store> [fan]                                   join adjacent parts until none are left to join
-  find   <store> <text>.. | count <store> <key> <value> | hunt <store>
+  find   <store> <text>.. | count <store> <key> <value>
   verify <log> <store> | dump <store> | info <store> | scrub <store> [replica]"),
     }
 }

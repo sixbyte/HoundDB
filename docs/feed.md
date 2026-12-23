@@ -16,7 +16,7 @@ hounddb tail 127.0.0.1:7001 [position|end] [id]  # simple reader: lines on stdou
 - Positions survive sealing, merging, restarts and `scrub`. HoundDB never deletes logs, so a position does not expire.
 - The **store id** (8 bytes) says which store a position belongs to. Always keep the two together.
 - Only **durable** data is sent: what a reader has seen is still there, at the same position, after a power loss.
-- What was handed out is **searchable**: a `find`, `count` or `hunt` that starts after a line arrived sees that line, also while logs are being sealed or parts merged.
+- What was handed out is **searchable**: a `find` or `count` that starts after a line arrived sees that line, also while logs are being sealed or parts merged.
 - Every line ends with `\n`. If an ingested file lacks the last one, the feed adds it.
 - Lines carry no metadata. The client id of the sender is not available.
 
@@ -73,7 +73,7 @@ A closed connection without STOP is harmless: connect again with the last saved 
 3. The position of a line inside a DATA frame is the frame's position plus the offset of the line in the payload.
 4. Save after a number of frames or seconds, not after each line. It only decides how much is read again.
 5. Expect lines that are out of order in event time, because several senders are interleaved.
-6. For questions about the past, use `find`, `count` or `hunt`.
+6. For questions about the past, use `find` or `count`.
 
 An engine in Rust can use `hounddb::feed::Client`. `tests/feed.py` contains a complete reader in about 30 lines of Python.
 
@@ -102,7 +102,7 @@ hounddb tail 127.0.0.1:7001 [位置|end] [ID]       # 簡易な読み手。行�
 - パート化、統合、再起動、`scrub` をしても位置は変わりません。HoundDBはログを消さないため、位置に期限はありません。
 - **ストアID**（8バイト）は、その位置がどのストアのものかを示します。必ず位置と一緒に保存してください。
 - **ディスクに確定したデータだけ**を渡します。一度渡した行は、停電の後も同じ位置に残っています。
-- 渡した行は、その時点で必ず**検索にも出ます**。行を受け取った後に始めた `find`、`count`、`hunt` には、パート化や統合の最中でもその行が含まれます。
+- 渡した行は、その時点で必ず**検索にも出ます**。行を受け取った後に始めた `find` と `count` には、パート化や統合の最中でもその行が含まれます。
 - すべての行は `\n` で終わります。取り込んだファイルの末尾に改行がなければ補います。
 - 行に付加情報はありません。送信元の番号は取得できません。
 
@@ -159,7 +159,7 @@ STOPなしで切断された場合は、最後に保存した位置で接続し�
 3. DATAの中の行の位置は、「DATAの位置＋本体の中での行の先頭」です。
 4. 保存は1行ごとではなく、一定の数のDATAごと、または数秒ごとで十分です。間隔で変わるのは、読み直す量だけです。
 5. 複数の送信元が混ざるため、イベント時刻は前後します。
-6. 過去の確認には `find`、`count`、`hunt` を使います。
+6. 過去の確認には `find` と `count` を使います。
 
 Rustで作る場合は `hounddb::feed::Client` を使えます。`tests/feed.py` には、Pythonで約30行の読み手があります。
 

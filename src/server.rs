@@ -13,7 +13,7 @@ pub const MAX_FRAME: usize = 4 << 20;
 const GROUP: usize = 8 << 20;
 
 #[derive(Clone)]
-pub struct Cfg { pub part: u64, pub cell: usize, pub age: Duration, pub fan: usize, pub verbose: bool }
+pub struct Cfg { pub part: u64, pub cell: usize, pub age: Duration, pub fan: usize }
 struct Msg { client: u64, seq: u64, data: Vec<u8>, to: TcpStream }
 
 fn reply(to: &mut TcpStream, status: u8, seq: u64) -> bool {
@@ -50,12 +50,9 @@ pub fn serve(dir: &Path, l: TcpListener, cfg: Cfg, stop: Arc<AtomicBool>) -> Res
     if old.is_empty() { w.start_receiving() }
     // At most two closed logs wait for sealing; beyond that, receiving slows down.
     let (stx, srx) = sync_channel::<u64>(2);
-    let (v, fan, root) = (cfg.verbose, cfg.fan, dir.to_path_buf());
+    let (fan, root) = (cfg.fan, dir.to_path_buf());
     let sealer = std::thread::spawn(move || {
-        let go = |w: &mut Writer, n: u64| match w.seal(n) {
-            Ok(b) => for (id, t) in b.alerts { if v { println!("ALERT session={} t={t}", id.iter().map(|x| format!("{x:02x}")).collect::<String>()) } },
-            Err(e) => { eprintln!("fatal: {e}"); std::process::abort() }
-        };
+        let go = |w: &mut Writer, n: u64| if let Err(e) = w.seal(n) { eprintln!("fatal: {e}"); std::process::abort() };
         old.into_iter().for_each(|n| go(&mut w, n));
         // Merging runs on its own thread; only the final manifest switch happens here.
         let mut job: Option<(Vec<Part>, std::thread::JoinHandle<Result<Part, String>>)> = None;

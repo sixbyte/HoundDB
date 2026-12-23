@@ -6,7 +6,7 @@
 //! to show that the test would notice a missing one.
 //! A feed reader follows the store until the cut: nothing it was given may be lost or change place afterwards.
 //! `crash rot <flips> <seed>`: damage one place at a time; every answer must be right or flagged.
-use hounddb::{db::*, disk::{self, Op}, feed, server, timeline};
+use hounddb::{db::*, disk::{self, Op}, feed, server};
 use std::{collections::{BTreeMap, HashMap}, net::TcpListener, panic, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Duration};
 
 struct R(u64);
@@ -147,7 +147,7 @@ fn check(root: &Path, clients: &[Vec<Vec<u8>>], acked: &HashMap<u64, u64>, pos: 
     // An unfinished tail is expected right after a power loss, but not after recovery.
     let bad: Vec<String> = db.dump(|b| all.extend_from_slice(b)).into_iter().filter(|e| pos.is_some() || !e.contains(UNFINISHED)).collect();
     if !bad.is_empty() { return Err(format!("reported damage: {}", bad[0])) }
-    // Every line must also be reachable through the filters, the summaries and the timelines.
+    // Every line must also be reachable through the filters and the summaries.
     if pos.is_some() && !all.is_empty() {
         let lines: Vec<&[u8]> = all[..all.len() - 1].split(|&c| c == b'\n').collect();
         let tag = |l: &[u8]| { let a = memchr::memmem::find(l, b"\"tag\":\"").unwrap() + 7; l[a..a + memchr::memchr(b'"', &l[a..]).unwrap()].to_vec() };
@@ -159,11 +159,6 @@ fn check(root: &Path, clients: &[Vec<Vec<u8>>], acked: &HashMap<u64, u64>, pos: 
         let want = lines.iter().filter(|l| memchr::memmem::find(l, b"New-InboxRule").is_some()).count() as u64;
         let n = db.count("event", b"New-InboxRule");
         if n.0 != want || !n.2.is_empty() { return Err(format!("count is {} instead of {want}", n.0)) }
-        let mut st: BTreeMap<[u8; 16], timeline::State> = BTreeMap::new();
-        for (id, e) in lines.iter().filter_map(|l| hounddb::store::line_event(l)) { st.entry(id).or_default().step(&e) }
-        let want: Vec<_> = st.values().map(|s| s.verdict()).filter(|v| *v != timeline::Verdict::None).collect();
-        let v: Vec<_> = db.hunt(None)?.0.into_iter().map(|x| x.1).collect();
-        if v != want { return Err(format!("correlation differs: {} verdicts instead of {}", v.len(), want.len())) }
     }
     let mut got: Vec<Vec<u8>> = vec![vec![]; clients.len()];
     for l in all.split_inclusive(|&c| c == b'\n') {
@@ -217,7 +212,7 @@ fn power(states: usize, seed: u64, skip: Option<&str>) {
     std::fs::create_dir_all(root.parent().unwrap()).unwrap();
     let mut r = R(seed);
     let clients: Vec<Vec<Vec<u8>>> = (1..=3).map(|c| (1..=120).map(|s| batch(c, s, &mut r)).collect()).collect();
-    let cfg = server::Cfg { part: 400_000, cell: 100_000, age: Duration::from_millis(200), fan: 3, verbose: false };
+    let cfg = server::Cfg { part: 400_000, cell: 100_000, age: Duration::from_millis(200), fan: 3 };
     disk::trace_start();
     run(&root, &clients, &cfg, true);
     let mut ops = disk::trace_stop();
@@ -289,20 +284,18 @@ fn rot(flips: usize, seed: u64, fan: usize) {
     std::fs::create_dir_all(&base).unwrap();
     let mut r = R(seed);
     let clients: Vec<Vec<Vec<u8>>> = (1..=2).map(|c| (1..=150).map(|s| batch(c, s, &mut r)).collect()).collect();
-    run(&root, &clients, &server::Cfg { part: 600_000, cell: 100_000, age: Duration::from_secs(60), fan, verbose: false }, true);
+    run(&root, &clients, &server::Cfg { part: 600_000, cell: 100_000, age: Duration::from_secs(60), fan }, true);
     // Leave some data in the receive log.
     let tokens = ["c1-3-0-", "c2-149-1-"].iter().map(|p| { let l = clients.iter().flatten().flat_map(|b| b.split(|&c| c == b'\n')).find(|l| memchr::memmem::find(l, p.as_bytes()).is_some()).unwrap(); let a = memchr::memmem::find(l, p.as_bytes()).unwrap(); l[a..a + memchr::memchr(b'"', &l[a..]).unwrap()].to_vec() }).chain([b"New-InboxRule".to_vec(), b"absent-token".to_vec()]).collect::<Vec<_>>();
-    type Ans = (Vec<u8>, Vec<Vec<Vec<u8>>>, u64, Vec<(String, timeline::Verdict)>);
+    type Ans = (Vec<u8>, Vec<Vec<Vec<u8>>>, u64);
     /// Each answer with a flag: was damage reported?
-    fn ask(root: &Path, tokens: &[Vec<u8>]) -> Result<(Ans, [bool; 4], (Vec<u8>, bool)), String> {
+    fn ask(root: &Path, tokens: &[Vec<u8>]) -> Result<(Ans, [bool; 3], (Vec<u8>, bool)), String> {
         let db = Db::open(root)?;
         let mut d = vec![];
         let b0 = !db.dump(|x| d.extend_from_slice(x)).is_empty();
         let f: Vec<Found> = tokens.iter().map(|t| db.find(t)).collect();
         let b1 = f.iter().any(|x| !x.damaged.is_empty());
         let (n, _, c) = db.count("event", b"New-InboxRule");
-        let h = db.hunt(Some(timeline::RULE));
-        let b3 = h.is_err();
         // Read on behind each damaged stretch, as a reader that accepts the gap would.
         let (mut fed, mut gap, mut from) = (vec![], false, 0);
         loop {
@@ -310,10 +303,10 @@ fn rot(flips: usize, seed: u64, fan: usize) {
             fed.extend(b);
             match e { None => break, Some(e) => { gap = true; if e.next <= e.at { break } from = e.next } }
         }
-        Ok(((d, f.into_iter().map(|x| x.lines).collect(), n, h.map(|x| x.0).unwrap_or_default()), [b0, b1, !c.is_empty(), b3], (fed, gap)))
+        Ok(((d, f.into_iter().map(|x| x.lines).collect(), n), [b0, b1, !c.is_empty()], (fed, gap)))
     }
     let (want, flags, fed) = ask(&root, &tokens).unwrap();
-    assert!(fed == (want.0.clone(), false) && flags == [false; 4] && want.0.len() == clients.iter().flatten().map(|b| b.len()).sum::<usize>());
+    assert!(fed == (want.0.clone(), false) && flags == [false; 3] && want.0.len() == clients.iter().flatten().map(|b| b.len()).sum::<usize>());
     let mut files = vec![];
     let mut stack = vec![root.clone()];
     while let Some(d) = stack.pop() { for e in std::fs::read_dir(d).unwrap().flatten() { if e.path().is_dir() { stack.push(e.path()) } else if e.file_name() != "LOCK" && e.metadata().unwrap().len() > 0 { files.push(e.path()) } } }
@@ -334,8 +327,8 @@ fn rot(flips: usize, seed: u64, fan: usize) {
                 // An unreadable end of the newest log looks like data that is still being written: the feed waits there.
                 let fine = if gap { let mut w = want.0.split_inclusive(|&c| c == b'\n'); fed.split_inclusive(|&c| c == b'\n').all(|l| w.any(|x| x == l)) } else { fed == want.0 || name.starts_with("wal-") && want.0.starts_with(&fed) };
                 if !fine { wrong += 1; *seen.entry(format!("wrong feed {name} gap {gap} kind {kind}")).or_default() += 1; }
-                let ok = [a.0 == want.0, a.1 == want.1, a.2 == want.2, a.3 == want.3];
-                if (0..4).any(|k| !ok[k] && !b[k]) { wrong += 1; *seen.entry(format!("wrong {name} {ok:?} {b:?} kind {kind}")).or_default() += 1 } else if b.contains(&true) { flagged += 1 } else { silent_ok += 1 }
+                let ok = [a.0 == want.0, a.1 == want.1, a.2 == want.2];
+                if (0..3).any(|k| !ok[k] && !b[k]) { wrong += 1; *seen.entry(format!("wrong {name} {ok:?} {b:?} kind {kind}")).or_default() += 1 } else if b.contains(&true) { flagged += 1 } else { silent_ok += 1 }
             }
         }
         // Repair sealed files from the replica.
