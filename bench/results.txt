@@ -1,0 +1,160 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 20.41s
+== hostile input
+mutated 1 OK raw=15093035 rows=40000 cells=14 skeletons/cell=8.6 raw_fallback_rows=13660
+mutated 16 OK raw=15093035 rows=40000 cells=1 skeletons/cell=11.0 raw_fallback_rows=26902
+random_bytes 1 OK raw=2010982 rows=20000 cells=2 skeletons/cell=10.0 raw_fallback_rows=18088
+random_bytes 16 OK raw=2010982 rows=20000 cells=1 skeletons/cell=21.0 raw_fallback_rows=17522
+new_format_every_line 1 OK raw=5760000 rows=60000 cells=6 skeletons/cell=0.0 raw_fallback_rows=60000
+new_format_every_line 16 OK raw=5760000 rows=60000 cells=1 skeletons/cell=0.0 raw_fallback_rows=60000
+duplicate_timestamps 1 OK raw=1008890 rows=20000 cells=1 skeletons/cell=1.0 raw_fallback_rows=0
+duplicate_timestamps 16 OK raw=1008890 rows=20000 cells=1 skeletons/cell=1.0 raw_fallback_rows=0
+edge_ints 1 OK raw=873761 rows=20000 cells=1 skeletons/cell=1.0 raw_fallback_rows=0
+edge_ints 16 OK raw=873761 rows=20000 cells=1 skeletons/cell=1.0 raw_fallback_rows=0
+odd_quotes 1 OK raw=292253 rows=20000 cells=1 skeletons/cell=54.0 raw_fallback_rows=0
+odd_quotes 16 OK raw=292253 rows=20000 cells=1 skeletons/cell=54.0 raw_fallback_rows=0
+long_line 1 OK raw=40000007 rows=2 cells=1 skeletons/cell=0.0 raw_fallback_rows=2
+long_line 16 OK raw=40000007 rows=2 cells=1 skeletons/cell=0.0 raw_fallback_rows=2
+tabs 1 OK raw=345271 rows=20000 cells=1 skeletons/cell=2.0 raw_fallback_rows=0
+tabs 16 OK raw=345271 rows=20000 cells=1 skeletons/cell=2.0 raw_fallback_rows=0
+tiny 1 OK raw=1 rows=1 cells=1 skeletons/cell=0.0 raw_fallback_rows=1
+tiny 16 OK raw=1 rows=1 cells=1 skeletons/cell=0.0 raw_fallback_rows=1
+count x7 75 75
+count x49 73 73
+count none 0 0
+== signin
+raw=551222563 rows=1131137 cells=33 skeletons/cell=1.0 raw_fallback_rows=0
+size: cells.bin=25727536 map.bin=6240966 timeline.bin=5448936 timeline.dir=534972 summary.bin=1061 dir.bin=511 (rules inside cells=45234) total=37953982
+columns: const=0 time_rel=0 plain=66 dependent=264 dict=132
+time: read=0.17s lex=0.55s encode=0.59s map=0.07s timeline=0.10s stream=0.01s sync=0.01s total=1.50s => 368 MB/s on one core
+stream: events=1131137 live_sessions=5494 alerts=49 90.2M events/s
+verify: OK, 551222563 bytes identical, 1746 MB/s
+== proxy
+raw=527041426 rows=1900000 cells=32 skeletons/cell=20.0 raw_fallback_rows=0
+size: cells.bin=60337058 map.bin=6474824 timeline.bin=0 timeline.dir=0 summary.bin=4 dir.bin=551 (rules inside cells=847392) total=66812437
+columns: const=1600 time_rel=160 plain=1568 dependent=1985 dict=6207
+time: read=0.16s lex=0.75s encode=1.81s map=0.09s timeline=0.00s stream=0.00s sync=0.02s total=2.82s => 187 MB/s on one core
+verify: OK, 527041426 bytes identical, 708 MB/s
+== crash tests
+power loss: operations=824 commits=10 merges=2 states=2000 (single=652, kill+power=679, power+power=669) failures=0
+bit rot (merge fan 0): files=22 cases=1500 reported=930 refused_to_open=0 harmless=570 WRONG=0 panics=0; repaired from replica=1229 not repaired=0
+bit rot (merge fan 3): files=10 cases=1500 reported=780 refused_to_open=0 harmless=720 WRONG=0 panics=0; repaired from replica=860 not repaired=0
+power loss with wal syncs removed: operations=791 commits=10 merges=2 states=200 (single=60, kill+power=76, power+power=64) failures=135 first: state 0, cut 377/791, kind 0: before recovery: client 1: 92 acknowledged, 64 stored
+power loss with dir syncs removed: operations=738 commits=9 merges=2 states=200 (single=67, kill+power=64, power+power=69) failures=102 first: state 0, cut 407/738, kind 0: manifest is missing
+power loss with part syncs removed: operations=814 commits=10 merges=2 states=200 (single=63, kill+power=60, power+power=77) failures=118 first: state 0, cut 631/814, kind 0: before recovery: reported damage: part-0000000000000003/dir.bin: checksum mismatch
+power loss with manifest syncs removed: operations=842 commits=10 merges=2 states=200 (single=64, kill+power=70, power+power=66) failures=42 first: state 7, cut 155/842, kind 1: manifest 2: checksum mismatch
+sender {"acked": 919, "reconnects": 10, "sent": 933} 85 MB/s
+sender {"acked": 918, "reconnects": 10, "sent": 930} 84 MB/s
+kills=12 raw=119999396 identical: signin=True proxy=True exit=0 
+generation=20 parts=16 rows=170436 raw=60396283 stored=10923870 next_wal=18 clients={1: 466, 2: 458}
+log tail repairs: 0
+== receiving
+signin: durable 837 MB/s, sealed 285 MB/s, cpu=1.87s rss=199MB
+   generation=6 parts=4 rows=1131137 raw=551222563 stored=41728072 next_wal=4
+   verify: OK, 551222563 bytes identical, 1734 MB/s
+proxy: durable 899 MB/s, sealed 159 MB/s, cpu=3.25s rss=216MB
+   generation=6 parts=4 rows=1900000 raw=527041426 stored=71877177 next_wal=4
+   verify: OK, 527041426 bytes identical, 710 MB/s
+one line per batch, one at a time: ack p50=0.11ms p99=0.22ms max=2.58ms
+== boundaries
+boundary: OK, 188 lookups
+== merging
+{"acked": 2105, "reconnects": 0, "sent": 2105} 155 MB/s
+before
+   generation=326 parts=324 rows=1131137 raw=551222563 stored=97557756
+   97174 bytes of manifest
+   find 192.0.2.99: rows=0 cells=0 time=2.62ms bytes=4846185 reads=1494
+   find deadbeef-0000-4000-8000-00000000beef: rows=1 cells=1 time=2.88ms bytes=5512711 reads=1665
+   find 198.51.100.77: rows=5 cells=5 time=3.34ms bytes=5822573 reads=1793
+   count event=New-InboxRule: 264 cells_opened=0 time=3.60ms bytes=347071 reads=648
+   hunt (full scan): alert=49 review=85 blocks=324 time=26.94ms bytes=7895615 reads=972
+   hunt (rarest first): alert=49 review=75 blocks=311 time=25.79ms bytes=7685130 reads=959
+merge: parts 324 -> 31 in 38 merges, 0.80s
+after
+   generation=364 parts=31 rows=1131137 raw=551222563 stored=89672234
+   9430 bytes of manifest
+   find 192.0.2.99: rows=0 cells=0 time=0.50ms bytes=1239344 reads=318
+   find deadbeef-0000-4000-8000-00000000beef: rows=1 cells=1 time=0.74ms bytes=1437036 reads=378
+   find 198.51.100.77: rows=5 cells=5 time=1.11ms bytes=1640402 reads=480
+   count event=New-InboxRule: 264 cells_opened=0 time=0.49ms bytes=98073 reads=62
+   hunt (full scan): alert=49 review=85 blocks=154 time=18.45ms bytes=6215249 reads=216
+   hunt (rarest first): alert=49 review=75 blocks=132 time=13.80ms bytes=5474907 reads=194
+   verify: OK, 551222563 bytes identical, 1038 MB/s
+== search
+find 198.51.100.77: rows=5 cells=5 time=3.57ms bytes=1150310 reads=142
+find deadbeef-0000-4000-8000-00000000beef: rows=1 cells=1 time=0.87ms bytes=875399 reads=46
+find u00042@corp.example.co.jp: rows=265 cells=6 time=4.80ms bytes=3593499 reads=435
+find 192.0.2.99: rows=0 cells=0 time=0.02ms bytes=12799 reads=4
+find cdn-update-check.badsite.test: rows=7 cells=7 time=8.25ms bytes=3764220 reads=390
+find bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0: rows=3 cells=3 time=3.58ms bytes=1617178 reads=132
+find u00042: rows=5199 cells=32 time=199.91ms bytes=59320079 reads=14095
+find nothere.invalid: rows=0 cells=0 time=0.02ms bytes=16935 reads=5
+count event=New-InboxRule: 264 cells_opened=0 time=0.02ms bytes=1572 reads=2
+count ip=198.51.100.77: 5 cells_opened=33 time=5.05ms bytes=392790 reads=73
+hunt (full scan): alert=49 review=85 blocks=138 time=17.01ms bytes=5984419 reads=140
+hunt (rarest first): alert=49 review=75 blocks=113 time=11.92ms bytes=5008308 reads=115
+== grep cross-check
+match signin 198.51.100.77
+match signin deadbeef-0000-4000-8000-00000000beef
+match signin u00042@corp.example.co.jp
+match proxy cdn-update-check.badsite.test
+match proxy bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0
+match proxy u00042
+== AiTM verdicts by label
+     40 attack_full	Alert
+     10 attack_no_rule_log	Review
+     10 attack_no_signin_log	Review
+      5 attack_slow	Review
+     60 benign_vpn_rule	Review
+      9 benign_vpn_rule_bulk	Alert
+unlabelled sessions flagged: 0
+== Parquet + zstd (DuckDB)
+load rows (1131137, 1900000) 8.4s
+size pq/signin_V1_40960_3.parquet 32396202 write 0.6s
+size pq/signin_V1_122880_3.parquet 32466779 write 0.6s
+size pq/signin_V2_40960_3.parquet 32000308 write 0.5s
+size pq/signin_V2_122880_3.parquet 32070698 write 0.6s
+size pq/signin_V2_122880_19.parquet 31169784 write 3.6s
+size pq/proxy_V1_40960_3.parquet 74839756 write 1.6s
+size pq/proxy_V1_122880_3.parquet 70776144 write 1.7s
+size pq/proxy_V2_40960_3.parquet 73773179 write 1.5s
+size pq/proxy_V2_122880_3.parquet 69626507 write 1.6s
+size pq/proxy_V2_122880_19.parquet 64480511 write 32.5s
+--- row group 40960
+ip: rows=5 fresh=7.57ms warm=5.94ms bytes=5905630
+uuid: rows=1 fresh=9.76ms warm=8.39ms bytes=20635113 value=2025-12-09 12:08:59.973000
+user: rows=265 fresh=9.13ms warm=7.49ms bytes=5850359
+absent ip: rows=0 fresh=1.97ms warm=1.31ms bytes=198587
+domain: rows=7 fresh=29.53ms warm=26.29ms bytes=12050662
+sha256: rows=3 fresh=14.36ms warm=12.02ms bytes=5173737
+proxy user: rows=5199 fresh=192.33ms warm=188.01ms bytes=72617261
+absent domain: rows=0 fresh=3.29ms warm=2.09ms bytes=1173025
+count: rows=1 fresh=3.86ms warm=3.07ms bytes=431647 value=264
+hunt: rows=49 fresh=83.02ms warm=80.18ms bytes=6296476
+--- row group 122880
+ip: rows=5 fresh=16.87ms warm=14.36ms bytes=17407625
+uuid: rows=1 fresh=11.42ms warm=9.85ms bytes=25615072 value=2025-12-09 12:08:59.973000
+user: rows=265 fresh=13.74ms warm=11.60ms bytes=10447149
+absent ip: rows=0 fresh=1.30ms warm=0.97ms bytes=108842
+domain: rows=7 fresh=65.59ms warm=60.62ms bytes=31489714
+sha256: rows=3 fresh=32.31ms warm=27.83ms bytes=13711948
+proxy user: rows=5199 fresh=181.12ms warm=173.80ms bytes=69067979
+absent domain: rows=0 fresh=1.49ms warm=1.04ms bytes=385425
+count: rows=1 fresh=2.82ms warm=2.36ms bytes=371007 value=264
+hunt: rows=49 fresh=85.56ms warm=82.76ms bytes=6270890
+hunt sets equal: True 49
+== CPU and memory
+python only                                  cpu=  0.010s rss=     14MB
+duckdb idle (python binding)                 cpu=  0.108s rss=     63MB
+rulestore ingest signin                      cpu=  1.452s rss=     93MB
+duckdb ingest signin                         cpu=  2.057s rss=    156MB
+duckdb ingest signin, limit 256MB            cpu=  2.067s rss=    156MB
+rulestore ingest proxy                       cpu=  2.792s rss=     92MB
+duckdb ingest proxy                          cpu=  8.012s rss=    229MB
+rulestore find ip (x11)                      cpu=  0.042s rss=     15MB
+duckdb find ip (x1)                          cpu=  0.116s rss=     71MB
+rulestore find domain (x11)                  cpu=  0.093s rss=     15MB
+duckdb find domain (x1)                      cpu=  0.138s rss=     75MB
+rulestore find proxy user (x11)              cpu=  2.136s rss=     15MB
+duckdb find proxy user (x1)                  cpu=  0.319s rss=     88MB
+rulestore hunt (x22)                         cpu=  0.327s rss=     15MB
+duckdb hunt (x1)                             cpu=  0.202s rss=    149MB

@@ -1,0 +1,43 @@
+== bluecoat 511953486
+raw=511953486 rows=1424290 cells=31 skeletons/cell=1.0 raw_fallback_rows=17
+size: cells.bin=25439108 map.bin=2968720 timeline.bin=0 timeline.dir=0 summary.bin=4 dir.bin=477 (rules inside cells=65008) total=28408309
+columns: const=433 time_rel=0 plain=0 dependent=125 dict=217
+time: read=0.17s lex=0.59s encode=1.53s map=0.03s timeline=0.00s stream=0.00s sync=0.01s total=2.33s => 219 MB/s on one core
+verify: OK, 511953486 bytes identical, 960 MB/s
+rows: lines 1424290 parsed 1424290
+  parquet raw lines 40960 48052594
+  parquet raw lines 122880 47493979
+  parquet columns 40960 31452954
+  parquet columns 122880 30264391
+   find games.maktoob.com: rows=4511 cells=30 time=102.27ms bytes=25185334 reads=688
+      parquet raw lines: rows=4512 time=363.3ms bytes=48080432
+      parquet columns: rows=4512 time=247.7ms bytes=31105237
+   find www.facebook.com: rows=46083 cells=31 time=125.09ms bytes=25525410 reads=710
+      parquet raw lines: rows=46100 time=411.1ms bytes=48080433
+      parquet columns: rows=46100 time=366.4ms bytes=31105238
+   find no-such-host.example: rows=0 cells=0 time=0.02ms bytes=29149 reads=8
+      parquet raw lines: rows=0 time=418.2ms bytes=48080433
+      parquet columns: rows=0 time=249.1ms bytes=31105238
+   find user_142: rows=2850 cells=31 time=98.26ms bytes=25525410 reads=710
+      parquet raw lines: rows=2850 time=375.4ms bytes=48080433
+      parquet columns: rows=2850 time=242.2ms bytes=31105238
+== zeek 35430397
+raw=35430397 rows=99205 cells=3 skeletons/cell=1.0 raw_fallback_rows=36
+size: cells.bin=3204547 map.bin=2289196 timeline.bin=0 timeline.dir=0 summary.bin=4 dir.bin=65 (rules inside cells=29965) total=5493812
+columns: const=13 time_rel=0 plain=3 dependent=52 dict=13
+time: read=0.01s lex=0.04s encode=0.17s map=0.01s timeline=0.00s stream=0.00s sync=0.00s total=0.23s => 154 MB/s on one core
+verify: OK, 35430397 bytes identical, 723 MB/s
+rows: lines 99205 parsed 99205
+  parquet raw lines 40960 4486883
+  parquet raw lines 122880 4456670
+  parquet columns 40960 4006389
+  parquet columns 122880 4026438
+   find cdn.intermarkets.net: rows=10013 cells=3 time=14.77ms bytes=3290548 reads=148
+      parquet raw lines: rows=10013 time=41.3ms bytes=4501762
+      parquet columns: rows=10013 time=69.5ms bytes=3993643
+   find no-such-host.example: rows=0 cells=0 time=0.02ms bytes=4161 reads=2
+      parquet raw lines: rows=0 time=36.0ms bytes=4501762
+      parquet columns: rows=0 time=34.2ms bytes=3993643
+   find Ckysfn24OwzeDnYM9g: rows=4 cells=1 time=5.09ms bytes=1668532 reads=61
+      parquet raw lines: rows=4 time=33.4ms bytes=4501762
+      parquet columns: rows=4 time=32.7ms bytes=3993643

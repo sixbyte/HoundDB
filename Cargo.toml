@@ -1,0 +1,15 @@
+[package]
+name = "hounddb"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+zstd = "0.13"
+rustc-hash = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+sha2 = "0.10"
+memchr = "2"
+[profile.release]
+opt-level = 3
+debug = 1
+lto = true
+codegen-units = 1

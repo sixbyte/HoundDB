@@ -1,0 +1,98 @@
+use hounddb::{db::*, server, timeline};
+use std::{io::Write, path::Path, sync::{atomic::AtomicBool, Arc}, time::{Duration, Instant}};
+
+fn die(e: impl std::fmt::Display) -> ! { eprintln!("error: {e}"); std::process::exit(1) }
+/// Run `f` 11 times including open; print the median and the bytes read by one run.
+fn bench<T>(dir: &str, f: impl Fn(&Db) -> T) -> (T, String) {
+    let mut last = None;
+    let mut ts: Vec<f64> = (0..11).map(|_| {
+        let t = Instant::now();
+        let s = Db::open(Path::new(dir)).unwrap_or_else(|e| die(e));
+        let r = f(&s);
+        let q = t.elapsed().as_secs_f64() * 1e3;
+        last = Some((r, s.bytes(), s.reads()));
+        q
+    }).collect();
+    ts.sort_by(|a, b| a.total_cmp(b));
+    let (r, b, n) = last.unwrap();
+    (r, format!("time={:.2}ms bytes={b} reads={n}", ts[5]))
+}
+/// A partial answer is still printed, but the exit code and stderr say so.
+fn report(bad: &[String]) { if !bad.is_empty() { bad.iter().for_each(|b| eprintln!("DAMAGED: {b}")); std::process::exit(2) } }
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let num = |i: usize, d: f64| a.get(i).map_or(d, |x| x.parse().unwrap_or_else(|_| die(format!("bad number: {x}"))));
+    match (a.get(1).map(|s| s.as_str()), a.len()) {
+        (Some("ingest"), 4..) => { Writer::open(Path::new(&a[3]), (num(4, 16.0) * 1048576.0) as usize).unwrap_or_else(|e| die(e)).ingest(Path::new(&a[2])); }
+        (Some("serve"), 4..) => {
+            let l = std::net::TcpListener::bind(&a[3]).unwrap_or_else(|e| die(e));
+            let cfg = server::Cfg { part: (num(4, 128.0) * 1048576.0) as u64, cell: (num(5, 16.0) * 1048576.0) as usize, age: Duration::from_secs_f64(num(6, 60.0)), fan: num(7, 8.0) as usize, verbose: true };
+            server::serve(Path::new(&a[2]), l, cfg, Arc::new(AtomicBool::new(false))).unwrap_or_else(|e| die(e));
+        }
+        (Some("send"), 5..) => {
+            let d = std::fs::read(&a[4]).unwrap_or_else(|e| die(e));
+            if d.last().is_some_and(|&c| c != b'\n') { die("the log must end with a newline") }
+            let t = Instant::now();
+            let r = server::send(&a[2], num(3, 0.0) as u64, &server::batches(&d, (num(5, 1024.0) * 1024.0) as usize), num(6, 8.0) as u64, &AtomicBool::new(false));
+            println!("{r:?} {:.0} MB/s", d.len() as f64 / 1e6 / t.elapsed().as_secs_f64());
+        }
+        (Some("verify"), 4..) => {
+            let raw = std::fs::read(&a[2]).unwrap_or_else(|e| die(e));
+            let (mut p, t, mut same) = (0, Instant::now(), true);
+            report(&Db::open(Path::new(&a[3])).unwrap_or_else(|e| die(e)).dump(|b| { same &= raw.get(p..p + b.len()) == Some(b); p += b.len() }));
+            if !same || p != raw.len() { die("content differs") }
+            println!("verify: OK, {p} bytes identical, {:.0} MB/s", p as f64 / 1e6 / t.elapsed().as_secs_f64());
+        }
+        (Some("dump"), 3..) => { let mut o = std::io::stdout().lock(); report(&Db::open(Path::new(&a[2])).unwrap_or_else(|e| die(e)).dump(|b| o.write_all(b).unwrap_or_else(|e| die(e)))) }
+        (Some("find"), 4..) => for t in &a[3..] {
+            let (f, s) = bench(&a[2], |s| s.find(t.as_bytes()));
+            println!("find {t}: rows={} cells={} {s}", f.lines.len(), f.cells);
+            if std::env::var("SHOW").is_ok() { f.lines.iter().for_each(|l| println!("{}", String::from_utf8_lossy(l))) }
+            report(&f.damaged);
+        },
+        (Some("count"), 5..) => {
+            let ((n, o, bad), s) = bench(&a[2], |s| s.count(&a[3], a[4].as_bytes()));
+            println!("count {}={}: {n} cells_opened={o} {s}", a[3], a[4]);
+            report(&bad);
+        }
+        (Some("hunt"), 3..) => for (n, k) in [("full scan", None), ("rarest first", Some(timeline::RULE))] {
+            let (r, s) = bench(&a[2], |s| s.hunt(k));
+            let (v, b) = r.unwrap_or_else(|e| { eprintln!("DAMAGED: {e}"); std::process::exit(2) });
+            let al = v.iter().filter(|x| x.1 == timeline::Verdict::Alert).count();
+            println!("hunt ({n}): alert={al} review={} blocks={b} {s}", v.len() - al);
+            if k.is_none() { if let Ok(p) = std::env::var("OUT") { std::fs::write(p, v.iter().map(|(i, x)| format!("{i}\t{x:?}\n")).collect::<String>()).unwrap_or_else(|e| die(e)) } }
+        },
+        (Some("scrub"), 3..) => {
+            let (n, fixed, bad) = scrub(Path::new(&a[2]), a.get(3).map(Path::new)).unwrap_or_else(|e| die(e));
+            println!("scrub: files={n} repaired={} damaged={}", fixed.len(), bad.len());
+            fixed.iter().for_each(|f| println!("repaired {f}"));
+            report(&bad);
+        }
+        (Some("merge"), 3..) => {
+            let mut w = Writer::open(Path::new(&a[2]), 16 << 20).unwrap_or_else(|e| die(e));
+            let fan = num(3, 8.0) as usize;
+            let (t, from, mut runs) = (Instant::now(), w.man.parts.len(), 0);
+            if fan < 2 { die("fan must be at least 2") }
+            while let Some(src) = w.merge_plan(fan) {
+                let r = merge_parts(&w.dir, &src, &w.merge_name());
+                if let Err(e) = &r { eprintln!("merge skipped: {e}") }
+                w.install(&src, r.ok());
+                runs += 1;
+            }
+            println!("merge: parts {from} -> {} in {runs} merges, {:.2}s", w.man.parts.len(), t.elapsed().as_secs_f64());
+        }
+        (Some("info"), 3..) => {
+            let m = Manifest::load(Path::new(&a[2])).unwrap_or_else(|e| die(e)).unwrap_or_else(|| die("not a store"));
+            println!("generation={} parts={} rows={} raw={} stored={} next_wal={} clients={:?}", m.gen, m.parts.len(), m.parts.iter().map(|p| p.rows).sum::<u64>(), m.parts.iter().map(|p| p.raw).sum::<u64>(), m.parts.iter().flat_map(|p| &p.files).map(|f| f.1).sum::<u64>(), m.next_wal, m.clients);
+        }
+        _ => die("usage:
+  ingest <log> <store> [cell_mb]                         append a file as one atomic part
+  serve  <store> <addr> [part_mb] [cell_mb] [max_age_s] [merge_fan]
+                                                         receive batches with durable acknowledgements
+  send   <addr> <client_id> <log> [batch_kb] [window]
+  merge  <store> [fan]                                   join adjacent parts until none are left to join
+  find   <store> <text>.. | count <store> <key> <value> | hunt <store>
+  verify <log> <store> | dump <store> | info <store> | scrub <store> [replica]"),
+    }
+}
