@@ -308,7 +308,8 @@ fn probe(a: u64, m: u64) -> impl Iterator<Item = u64> {
 }
 fn for_tokens(l: &[u8], mut f: impl FnMut(&[u8])) {
     let (mut s, mut t) = (vec![], vec![]);
-    if lex(l, &mut s, &mut t) != Lexed::Raw { t.iter().for_each(|&(a, b)| f(&l[a as usize..b as usize])) }
+    // A control character that rules out a skeleton must not hide the line from a search.
+    if lex(l, &mut s, &mut t) == Lexed::Raw { f(l) } else { t.iter().for_each(|&(a, b)| f(&l[a as usize..b as usize])) }
 }
 
 /// Value counts per JSON key over a run of cells. None: too many values, or a cell could not answer from its rules.
@@ -460,7 +461,7 @@ pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, ver
                 let l = &raw[s as usize..e as usize];
                 rb.extend_from_slice(l); rb.push(b'\n'); rn += 1;
                 skel.clear(); tk.clear();
-                if lex(l, &mut skel, &mut tk) != Lexed::Raw {
+                if lex(l, &mut skel, &mut tk) == Lexed::Raw { index_values(Ty::Text, &[l], &mut keys) } else {
                     let at = |i: usize| &l[tk[i].0 as usize..tk[i].1 as usize];
                     index_values(Ty::Text, &(0..tk.len()).map(at).collect::<Vec<_>>(), &mut keys);
                     for (k, c) in key_cols(&skel) { add(&mut summary, k, Some((at(c), 1))) }
@@ -790,15 +791,33 @@ impl Store {
 
     /// Lines that hold `q` between delimiters, plus the number of candidate cells and any damage.
     pub fn find(&self, q: &Query) -> (Vec<Vec<u8>>, usize, Vec<String>) {
-        let (mut out, mut bad) = (vec![], vec![]);
-        let cand = self.candidates(&q.parts());
-        for &ci in &cand {
-            if let Err(e) = guard(|| self.find_cell(ci, q, &mut out)) { bad.push(format!("cell {ci} of {e}")) }
-        }
-        (out, cand.len(), bad)
+        let mut out = vec![];
+        let (n, bad) = self.find_from(q, 0, |l| out.extend(l));
+        (out, n, bad)
     }
+    /// The same, handing out the lines of one cell at a time, so that a common text does not need memory for
+    /// every line that contains it. Cells that end at or before offset `from` of this part are skipped.
+    /// Returns the number of cells opened, and what was damaged.
+    pub fn find_from(&self, q: &Query, from: u64, mut each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) {
+        let mut cand = self.candidates(&q.parts());
+        // Parts written by older versions do not record cell sizes. Then there is nothing to skip by.
+        if from > 0 {
+            let mut at = 0;
+            let skip = (0..self.cell_count()).take_while(|&i| self.cell_raw(i).is_some_and(|n| { at += n; at <= from })).count();
+            cand.retain(|&ci| ci >= skip);
+        }
+        let mut bad = vec![];
+        for &ci in &cand {
+            let mut out = vec![];
+            match guard(|| self.find_cell(ci, q, &mut out)) { Ok(()) => each(out), Err(e) => bad.push(format!("cell {ci} of {e}")) }
+        }
+        (cand.len(), bad)
+    }
+    /// Matching lines of one cell, in the order in which they arrived.
     fn find_cell(&self, ci: usize, q: &Query, out: &mut Vec<Vec<u8>>) {
         let c = self.enter(ci);
+        // (group as in `order`, row within the group, line)
+        let mut found: Vec<(u64, u32, Vec<u8>)> = vec![];
         let nd = &q.needle;
         // Each shared dictionary is searched once, however many columns use it.
         let entry: Vec<Vec<u32>> = c.classes.iter().map(|k| match &k.inline {
@@ -806,7 +825,7 @@ impl Store {
             None if nd.possible(k.vals.ty, k.vals.param) => nd.search(k.vals.ty, k.vals.param, &self.blk(k.vals.blk), k.vals.n as usize, false),
             None => vec![],
         }).collect();
-        for g in &c.groups {
+        for (gi, g) in c.groups.iter().enumerate() {
             let mut cache = Default::default();
             let mut hit: Vec<u32> = vec![];
             for (i, k) in g.cols.iter().enumerate() {
@@ -832,10 +851,23 @@ impl Store {
             if !hit.is_empty() {
                 hit.sort_unstable(); hit.dedup();
                 let s = self.rebuild(&c.classes, g, Some(&hit), &mut cache);
-                out.extend((0..s.len()).map(|i| s.get(i)).filter(|l| q.confirm(l)).map(|l| l.to_vec()));
+                found.extend(hit.iter().enumerate().map(|(i, &row)| (row, s.get(i))).filter(|(_, l)| q.confirm(l)).map(|(row, l)| (gi as u64 + 1, row, l.to_vec())));
             }
         }
-        if c.raw_rows > 0 { out.extend(self.blk(c.rawb).split(|&b| b == b'\n').filter(|l| q.line(l)).map(|l| l.to_vec())) }
+        if c.raw_rows > 0 { found.extend(self.blk(c.rawb).split(|&b| b == b'\n').zip(0..).filter(|(l, _)| q.line(l)).map(|(l, row)| (0, row, l.to_vec()))) }
+        // Lines of one group are in order already. Only a mixture needs the order of the whole cell.
+        if found.first().is_some_and(|f| found.iter().any(|x| x.0 != f.0)) {
+            let mut next = vec![0u32; c.groups.len() + 1];
+            let mut at: rustc_hash::FxHashMap<(u64, u32), usize> = Default::default();
+            let want: rustc_hash::FxHashSet<(u64, u32)> = found.iter().map(|f| (f.0, f.1)).collect();
+            for (i, g) in unplanes(&self.blk(c.order), c.rows as usize).into_iter().enumerate() {
+                let k = (g, next[g as usize]);
+                next[g as usize] += 1;
+                if want.contains(&k) { at.insert(k, i); }
+            }
+            found.sort_by_key(|f| at[&(f.0, f.1)]);
+        }
+        out.extend(found.into_iter().map(|f| f.2));
     }
 
     /// Count rows where JSON `key` == `val`. Returns (count, cells that had to be opened).
