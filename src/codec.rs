@@ -85,6 +85,11 @@ pub fn unplanes(b: &[u8], n: usize) -> Vec<u64> {
     v
 }
 
+/// Some of the values of `planes`, by position.
+pub fn pick32(b: &[u8], n: usize, at: &[u32]) -> Vec<u32> {
+    let w = if n == 0 { 0 } else { b.len() / n };
+    at.iter().map(|&i| { assert!((i as usize) < n); (0..w).fold(0u64, |x, k| x | (b[k * n + i as usize] as u64) << (8 * k)) as u32 }).collect()
+}
 /// The same for values that are known to fit into 32 bits.
 pub fn unplanes32(b: &[u8], n: usize) -> Vec<u32> {
     if n == 0 { return vec![] }
@@ -316,6 +321,8 @@ pub fn fixed_width(ty: Ty, param: u16) -> Option<usize> {
     match ty { Ty::Ip => Some(4), Ty::Uuid => Some(16), Ty::Hex => Some(param as usize), _ => None }
 }
 /// Decode only the requested rows, in the requested order.
+/// How many values have to be decoded, from the first on, to know these.
+pub fn until(rows: &[u32]) -> usize { rows.iter().max().map_or(0, |&r| r as usize + 1) }
 pub fn decode_rows(ty: Ty, param: u16, raw: &[u8], n: usize, rows: &[u32]) -> Strs {
     use std::io::Write;
     let mut s = Strs::new();
@@ -324,9 +331,9 @@ pub fn decode_rows(ty: Ty, param: u16, raw: &[u8], n: usize, rows: &[u32]) -> St
         return decode_plain(ty, param, &sub, rows.len());
     }
     match ty {
-        Ty::Time => { let t = undelta(raw, n); for &r in rows { write_time(t[r as usize], &mut s.buf); s.end() } }
-        Ty::IntDelta => { let t = undelta(raw, n); for &r in rows { put_int(t[r as usize], &mut s.buf); s.end() } }
-        Ty::Dec => { let t = undelta(raw, n); for &r in rows { let (t, p) = (t[r as usize], 10i64.pow(param as u32)); write!(s.buf, "{}.{:0w$}", t / p, t % p, w = param as usize).unwrap(); s.end() } }
+        Ty::Time => { let t = undelta(raw, until(rows)); for &r in rows { write_time(t[r as usize], &mut s.buf); s.end() } }
+        Ty::IntDelta => { let t = undelta(raw, until(rows)); for &r in rows { put_int(t[r as usize], &mut s.buf); s.end() } }
+        Ty::Dec => { let t = undelta(raw, until(rows)); for &r in rows { let (t, p) = (t[r as usize], 10i64.pow(param as u32)); write!(s.buf, "{}.{:0w$}", t / p, t % p, w = param as usize).unwrap(); s.end() } }
         Ty::IntPlane => for &r in rows {
             let v = raw.chunks_exact(n).enumerate().fold(0u64, |v, (k, p)| v | (p[r as usize] as u64) << (8 * k));
             put_int(v as i64, &mut s.buf); s.end()
@@ -334,9 +341,10 @@ pub fn decode_rows(ty: Ty, param: u16, raw: &[u8], n: usize, rows: &[u32]) -> St
         _ => {
             let mut p = 0;
             let mut a = 0;
-            let mut off: Vec<usize> = Vec::with_capacity(n + 1);
+            let mut off: Vec<usize> = Vec::with_capacity(until(rows) + 1);
             off.push(0);
-            for _ in 0..n { a += get_var(raw, &mut p) as usize; off.push(a) }
+            for _ in 0..until(rows) { a += get_var(raw, &mut p) as usize; off.push(a) }
+            for _ in until(rows)..n { get_var(raw, &mut p); }
             for &r in rows { s.buf.extend_from_slice(&raw[p + off[r as usize]..p + off[r as usize + 1]]); s.end() }
         }
     }
