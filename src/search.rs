@@ -3,9 +3,9 @@
 //! Work is ordered so that as little as possible is read: whole cells are skipped by time range and by the map,
 //! conditions are tested once per dictionary entry, rows are grouped by dictionary code, and lines are
 //! rebuilt only for rows that are shown. Cells are independent, so every thread takes the next one.
-use crate::{codec::*, db::Db, disk::guard, eval::{self, E}, fields::{self, Defs, Json, Piece, Spec}, lexer::*, spl::*, store::{Core, Data, Query, Store, View}};
+use crate::{codec::*, db::Db, disk::guard, eval::{self, E}, fields::{self, Defs, Json, Piece, Spec}, lexer::*, spl::*, store::{Core, Data, Query, Store, View}, table};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::{cell::{OnceCell, RefCell}, cmp::Ordering, collections::BTreeMap, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
+use std::{cell::{OnceCell, RefCell}, cmp::Ordering, collections::{BTreeMap, BTreeSet, BinaryHeap}, path::PathBuf, rc::Rc, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
 use xxhash_rust::xxh3::xxh3_128;
 
 pub struct Options {
@@ -23,11 +23,15 @@ pub struct Options {
     pub defs: Defs,
     /// The search in front and `search` ignore the case of ASCII letters. `where` never does.
     pub ignore_case: bool,
+    /// Directory with the CSV files for `lookup`; None: `lookups` in the store.
+    pub lookups: Option<PathBuf>,
+    /// Called from any thread while the store is read: cells done and cells in all.
+    pub progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
 }
 impl Default for Options {
     fn default() -> Self {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        Options { now, tz: 0, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), max_rows: 10_000, max_held: 5_000_000, timeout: None, cancel: None, defs: Defs::default(), ignore_case: false }
+        Options { now, tz: 0, threads: std::thread::available_parallelism().map_or(1, |n| n.get()), max_rows: 10_000, max_held: 5_000_000, timeout: None, cancel: None, defs: Defs::default(), ignore_case: false, lookups: None, progress: None }
     }
 }
 /// Values taken from the log are texts; results of functions are numbers, and `List` comes from `values`, `list` and `split`.
@@ -622,6 +626,7 @@ fn find_all(s: &Strs, g: &Glob) -> Vec<u8> {
 struct Total { int: i128, nano: i128, f: f64, n: u64 }
 impl Total {
     fn add(&mut self, x: Num) { self.n += 1; match x { Num::I(i) => self.int += i as i128, Num::D(d) => self.nano += d, Num::F(f) => self.f += f } }
+    fn times(&mut self, x: Num, k: u64) { self.n += k; match x { Num::I(i) => self.int += i as i128 * k as i128, Num::D(d) => self.nano += d * k as i128, Num::F(f) => self.f += f * k as f64 } }
     fn merge(&mut self, o: &Total) { self.int += o.int; self.nano += o.nano; self.f += o.f; self.n += o.n }
     fn exact(&self) -> i128 { self.int * NANO + self.nano }
 }
@@ -650,8 +655,62 @@ impl Moments {
         (t.fn_, t.m2)
     }
 }
+/// What `fieldsummary` knows about a field. Memory is bounded: with very many different values, rare ones are forgotten.
+#[derive(Clone, Default, Debug)]
+struct Tally { n: u64, num: u64, sum: Total, /** with their numbers, if they are any */ min: Option<(V, Option<Num>)>, max: Option<(V, Option<Num>)>, values: FxHashMap<Vec<u8>, u64>, /** the smallest hashes, once values were forgotten: their density tells how many there are */ hashes: Option<BTreeSet<u64>> }
+const KEPT: usize = 5000;
+const HASHES: usize = 4096;
+fn hash(v: &[u8]) -> u64 { xxh3_128(v) as u64 }
+fn note(h: &mut BTreeSet<u64>, x: u64) { if h.len() < HASHES { h.insert(x); } else if *h.last().unwrap() > x && h.insert(x) { h.pop_last(); } }
+impl Tally {
+    fn edge(&mut self, v: &V, x: Option<Num>) {
+        if self.min.as_ref().is_none_or(|m| v.cmp_as(x, &m.0, m.1).is_lt()) { self.min = Some((v.clone(), x)) }
+        if self.max.as_ref().is_none_or(|m| v.cmp_as(x, &m.0, m.1).is_gt()) { self.max = Some((v.clone(), x)) }
+    }
+    fn add(&mut self, v: &V, k: u64) {
+        self.n += k;
+        let x = v.num();
+        self.edge(v, x);
+        if let Some(x) = x { self.num += k; self.sum.times(x, k) }
+        let t = v.text();
+        if let Some(h) = &mut self.hashes { note(h, hash(&t)) }
+        *self.values.entry(t).or_default() += k;
+        self.trim();
+    }
+    fn hashed(&mut self) -> &mut BTreeSet<u64> { let v = &self.values; self.hashes.get_or_insert_with(|| { let mut h = BTreeSet::new(); v.keys().for_each(|k| note(&mut h, hash(k))); h }) }
+    fn trim(&mut self) {
+        if self.values.len() <= 2 * KEPT { return }
+        self.hashed();
+        let mut v: Vec<(Vec<u8>, u64)> = self.values.drain().collect();
+        v.select_nth_unstable_by(KEPT, |a, b| b.1.cmp(&a.1));
+        v.truncate(KEPT);
+        self.values.extend(v);
+    }
+    fn merge(&mut self, mut o: Tally) {
+        if self.hashes.is_some() || o.hashes.is_some() { let h = std::mem::take(o.hashed()); let m = self.hashed(); h.into_iter().for_each(|x| note(m, x)) }
+        self.n += o.n;
+        self.num += o.num;
+        self.sum.merge(&o.sum);
+        [&o.min, &o.max].into_iter().flatten().for_each(|v| self.edge(&v.0, v.1));
+        o.values.into_iter().for_each(|(v, k)| *self.values.entry(v).or_default() += k);
+        self.trim();
+    }
+    fn distinct(&self) -> i64 { match &self.hashes { Some(h) if h.len() == HASHES => ((HASHES - 1) as f64 / (*h.last().unwrap() as f64 / u64::MAX as f64)).round().min(self.n as f64) as i64, Some(h) => h.len() as i64, None => self.values.len() as i64 } }
+    /// Count, distinct count, whether that is exact, largest, mean, smallest, number of numbers, frequent values as JSON.
+    fn row(&self, n: usize) -> Vec<V> {
+        let int = |n: i64| V::Num(Num::I(n));
+        let end = |v: &Option<(V, Option<Num>)>| match v { None => V::Null, Some((V::Str(s), _)) => settled(s), Some((v, _)) => v.clone() };
+        let mut v: Vec<(&Vec<u8>, u64)> = self.values.iter().map(|(v, k)| (v, *k)).collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let mut j = String::from("[");
+        for (i, (v, k)) in v.into_iter().take(n).enumerate() { if i > 0 { j.push(',') } j.push_str("{\"value\":"); json_str(&mut j, v); j.push_str(&format!(",\"count\":{k}}}")) }
+        let mean = if self.num == 0 { V::Null } else { eval::num((self.sum.exact() as f64 / 1e9 + self.sum.f) / self.num as f64) };
+        vec![int(self.n as i64), int(self.distinct()), int(self.hashes.is_none() as i64), end(&self.max), mean, end(&self.min), int(self.num as i64), V::Str((j + "]").into_bytes())]
+    }
+}
 #[derive(Clone, Debug)]
 enum St {
+    Field(Box<Tally>),
     Count(u64), Sum(Total), Avg(Total), Min(Option<V>), Max(Option<V>), Dc(FxHashSet<u128>),
     Values(u32, FxHashSet<Vec<u8>>),
     /// Value and place in the log.
@@ -673,7 +732,7 @@ impl St {
         match f {
             Func::Count => St::Count(0), Func::Sum => St::Sum(Total::default()), Func::Avg => St::Avg(Total::default()), Func::Min => St::Min(None), Func::Max => St::Max(None), Func::Dc => St::Dc(Default::default()),
             Func::Values(n) => St::Values(n, Default::default()), Func::List(n) => St::List(n, vec![]), Func::First | Func::Earliest => St::Edge(false, None, V::Null), Func::Last | Func::Latest => St::Edge(true, None, V::Null),
-            Func::Perc(p) => St::Perc(p, Default::default()), Func::Mode => St::Mode(Default::default()), Func::Range => St::Range(None), Func::Var { all, root } => St::Var(all, root, Moments::default()),
+            Func::Perc(p) => St::Perc(p, Default::default()), Func::Mode => St::Mode(Default::default()), Func::Summary(_) => St::Field(Default::default()), Func::Range => St::Range(None), Func::Var { all, root } => St::Var(all, root, Moments::default()),
         }
     }
     /// Entries that take memory.
@@ -692,6 +751,7 @@ impl St {
             St::Mode(m) => *m.entry(v.text()).or_default() += k,
             St::Min(_) | St::Max(_) => self.better(v.clone()),
             St::Perc(..) | St::Range(_) | St::Var(..) => if let Some(x) = v.num() { self.number(x, k) },
+            St::Field(t) => t.add(v, k),
             St::List(..) | St::Edge(..) => unreachable!("needs a place"),
         }
     }
@@ -729,6 +789,7 @@ impl St {
             (St::List(_, a), St::List(_, b)) => { a.extend(b); self.trim() }
             (St::Edge(..), St::Edge(_, Some(at), v)) => self.place(at, || v),
             (St::Perc(_, a), St::Perc(_, mut b)) => { if b.len() > a.len() { std::mem::swap(a, &mut b) } b.into_iter().for_each(|(k, n)| *a.entry(k).or_default() += n) }
+            (St::Field(a), St::Field(b)) => a.merge(*b),
             (St::Mode(a), St::Mode(mut b)) => { if b.len() > a.len() { std::mem::swap(a, &mut b) } b.into_iter().for_each(|(k, n)| *a.entry(k).or_default() += n) }
             (St::Range(_), St::Range(Some((a, b)))) => { self.number(a, 1); self.number(b, 1) }
             (St::Var(_, _, a), St::Var(_, _, b)) => a.merge(&b),
@@ -758,6 +819,7 @@ impl St {
                 V::Num(v.into_iter().find(|x| if at < x.1 { true } else { at -= x.1; false }).unwrap().0)
             }
             St::Mode(m) => m.iter().map(|(k, n)| (n, V::Str(k.clone()))).min_by(|a, b| b.0.cmp(a.0).then_with(|| a.1.cmp(&b.1))).map_or(V::Null, |x| settled(&x.1.text())),
+            St::Field(_) => unreachable!("a row of its own"),
             St::Range(r) => r.map_or(V::Null, |(a, b)| eval::arith('-', b, a)),
             St::Var(all, root, m) => {
                 let (n, m2) = m.parts();
@@ -1042,6 +1104,7 @@ impl Frame<'_, '_> {
                     }
                 }
                 Arr::Any(v) => match &c.d {
+                    D::Const(_) | D::Val(_) if gid.is_none() => v[0].add(&Get::Col(&c).v(0), m as u64),
                     D::Dict(h, d) => {
                         // Each combination of group and value once, with its number.
                         let k = self.codes(*h);
@@ -1050,7 +1113,7 @@ impl Frame<'_, '_> {
                         p.sort_unstable();
                         for x in p.chunk_by(|a, b| a == b) { v[(x[0] >> 32) as usize].add(&d.v(x[0] as u32 as usize), x.len() as u64) }
                     }
-                    D::Int(x) if !matches!(f, Func::Values(_) | Func::Mode) => rows!(n, sel, gid, |r, g| if !null(r) { v[g].number(Num::I(x[r]), 1) }),
+                    D::Int(x) if !matches!(f, Func::Values(_) | Func::Mode | Func::Summary(_)) => rows!(n, sel, gid, |r, g| if !null(r) { v[g].number(Num::I(x[r]), 1) }),
                     _ => { let get = self.get(&c); rows!(n, sel, gid, |r, g| v[g].add(&get.v(r), 1)) }
                 },
                 Arr::Dc { codes, hashes } => if let D::Dict(h, d) = &c.d {
@@ -1095,7 +1158,7 @@ struct Dedup { n: usize, at: Vec<usize>, empty: bool }
 #[derive(Clone, Copy)]
 struct At { unit: u32, group: u32, row: u32, line: u32 }
 struct Row { v: Vec<V>, at: Option<At> }
-struct Job<'a> { parts: Vec<Option<Arc<Core>>>, tails: Vec<&'a [u8]>, units: Vec<Unit>, stop: AtomicBool, why: Mutex<Option<Result<&'static str, String>>>, held: AtomicUsize, bytes: AtomicU64, read: AtomicUsize, untimed: AtomicU64, deadline: Option<Instant>, o: &'a Options }
+struct Job<'a> { parts: Vec<Option<Arc<Core>>>, tails: Vec<&'a [u8]>, units: Vec<Unit>, stop: AtomicBool, why: Mutex<Option<Result<&'static str, String>>>, held: AtomicUsize, bytes: AtomicU64, read: AtomicUsize, untimed: AtomicU64, deadline: Option<Instant>, progress: Option<(Arc<dyn Fn(usize, usize) + Send + Sync>, AtomicUsize)>, o: &'a Options }
 struct Worker<'a> { job: &'a Job<'a>, open: Option<(usize, Store)>, skels: FxHashMap<Vec<u8>, Rc<Resolved>> }
 impl Drop for Worker<'_> { fn drop(&mut self) { self.close() } }
 impl<'a> Worker<'a> {
@@ -1188,6 +1251,7 @@ impl Job<'_> {
                 let i = next.fetch_add(1, Relaxed);
                 let Some(&u) = units.get(i) else { break };
                 let n = guard(|| f(&mut w, &mut t, u)).unwrap_or_else(|e| { bad.lock().unwrap().push((u, e)); 0 });
+                if let Some((f, done)) = &self.progress { f(done.fetch_add(1, Relaxed) + 1, units.len()) }
                 if enough < usize::MAX {
                     let p = &mut *prefix.lock().unwrap();
                     p.2.insert(i, n);
@@ -1357,12 +1421,13 @@ fn agg_plan(c: &Cmd, names: &mut Names, tz: i64, span: Option<i64>) -> Option<Ag
         Cmd::Stats { aggs, by } => { let aggs = list(aggs); AggPlan { keys: by.iter().map(|f| names.of(f)).collect(), span: None, time: if aggs.iter().any(|a| a.0.timed()) { names.of("_time") } else { 0 }, aggs, keep_null: false } }
         Cmd::Timechart { agg, by, .. } => { let aggs = list(agg); let s = span.unwrap(); AggPlan { keys: by.iter().map(|f| names.of(f)).collect(), span: Some((s, origin(s, tz))), time: names.of("_time"), aggs, keep_null: true } }
         Cmd::Top { fields, by, .. } => AggPlan { keys: by.iter().chain(fields).map(|f| names.of(f)).collect(), span: None, time: 0, aggs: vec![(Func::Count, None)], keep_null: false },
+        Cmd::Summary { n, fields } => AggPlan { keys: vec![], span: None, time: 0, aggs: fields.iter().flatten().map(|f| (Func::Summary(*n), Some(names.of(f)))).collect(), keep_null: false },
         _ => return None,
     })
 }
 /// Turn groups into the table that the command shows.
 fn finish(c: &Cmd, g: Groups, span: Option<i64>, tz: i64, range: (Option<i64>, Option<i64>)) -> Result<Table, String> {
-    let nk = match c { Cmd::Stats { by, .. } => by.len(), Cmd::Timechart { by, .. } => 1 + by.is_some() as usize, Cmd::Top { fields, by, .. } => fields.len() + by.len(), _ => unreachable!() };
+    let nk = match c { Cmd::Stats { by, .. } => by.len(), Cmd::Timechart { by, .. } => 1 + by.is_some() as usize, Cmd::Top { fields, by, .. } => fields.len() + by.len(), Cmd::Summary { .. } => 0, _ => unreachable!() };
     let v: Vec<(Vec<V>, Vec<St>)> = g.into_iter().map(|(k, s)| { let p = &mut 0; ((0..nk).map(|_| V::from_key(&k, p)).collect(), s) }).collect();
     let all: Vec<(usize, bool)> = (0..nk).map(|i| (i, false)).collect();
     // Parse every key once, not in every comparison.
@@ -1375,6 +1440,11 @@ fn finish(c: &Cmd, g: Groups, span: Option<i64>, tz: i64, range: (Option<i64>, O
             // Without `by` there is always an answer, also for no rows at all.
             if by.is_empty() && v.is_empty() { v.push((vec![], aggs.iter().map(|a| St::new(a.f)).collect())) }
             Table { names: by.iter().cloned().chain(aggs.iter().map(|a| a.name.clone())).collect(), rows: v.into_iter().map(|(k, s)| row(k.into_iter().chain(s.iter().map(|s| s.result())).collect())).collect(), open: false }
+        }
+        Cmd::Summary { n, fields } => {
+            let mut rows: Vec<Row> = v.pop().map_or(vec![], |x| x.1).into_iter().zip(fields.iter().flatten()).filter_map(|(s, f)| match s { St::Field(t) if t.n > 0 => Some(row(std::iter::once(V::Str(f.clone().into_bytes())).chain(t.row(*n as usize)).collect())), _ => None }).collect();
+            rows.sort_by(|a, b| a.v[0].text().cmp(&b.v[0].text()));
+            Table { names: ["field", "count", "distinct_count", "is_exact", "max", "mean", "min", "numeric_count", "values"].map(String::from).to_vec(), rows, open: false }
         }
         Cmd::Top { n, fields, by, rare } => {
             let nb = by.len();
@@ -1452,7 +1522,8 @@ fn reads(c: &Cmd) -> Vec<String> {
         Cmd::Eval { set, .. } => { let mut new: Vec<&str> = vec![]; for (n, e) in set { e.fields(&mut |f, _| if !new.contains(&f) { v.push(f.into()) }); new.push(n) } }
         Cmd::Rename(l) => { let mut new: Vec<&str> = vec![]; for (a, b) in l { if !new.contains(&&a[..]) { v.push(a.clone()) } new.push(b) } }
         Cmd::Table(names) | Cmd::Dedup { fields: names, .. } => v.extend(names.iter().cloned()),
-        Cmd::Fill(_) => {}
+        Cmd::Fill(_) | Cmd::Lookup { .. } | Cmd::Names => {}
+        Cmd::Summary { fields, .. } => v.extend(fields.iter().flatten().cloned()),
         Cmd::Fields { remove, names } => if !remove { v.extend(names.iter().cloned()) },
         Cmd::Stats { aggs, by } => { if aggs.iter().any(|a| a.f.timed()) { v.push("_time".into()) } v.extend(by.iter().cloned()); v.extend(aggs.iter().filter_map(|a| a.field.clone())) }
         Cmd::Timechart { agg, by, .. } => { v.push("_time".into()); v.extend(by.iter().cloned()); v.extend(agg.iter().filter_map(|a| a.field.clone())) }
@@ -1462,7 +1533,7 @@ fn reads(c: &Cmd) -> Vec<String> {
     }
     v
 }
-fn transforms(c: &Cmd) -> bool { matches!(c, Cmd::Stats { .. } | Cmd::Timechart { .. } | Cmd::Top { .. }) }
+fn transforms(c: &Cmd) -> bool { matches!(c, Cmd::Stats { .. } | Cmd::Timechart { .. } | Cmd::Top { .. } | Cmd::Summary { .. } | Cmd::Names) }
 
 pub fn search(db: &Db, text: &str, o: &Options) -> Result<Answer, String> {
     let mut p = parse(text, o.now, o.tz)?;
@@ -1470,8 +1541,39 @@ pub fn search(db: &Db, text: &str, o: &Options) -> Result<Answer, String> {
         p.filter = p.filter.fold();
         for c in &mut p.cmds { if let Cmd::Search(e) = c { *e = std::mem::replace(e, Expr::All).fold() } }
     }
-    execute(db, &p, o, o.timeout.map(|t| Instant::now() + t))
+    let dir = o.lookups.clone().unwrap_or_else(|| db.dir.join("lookups"));
+    for c in &mut p.cmds { if let Cmd::Lookup { table, keys, out, new } = c { *c = joined(&dir, table, keys, out.as_deref(), *new, o.ignore_case)? } }
+    let deadline = o.timeout.map(|t| Instant::now() + t);
+    if let Some(i) = p.cmds.iter().position(|c| matches!(c, Cmd::Summary { fields: None, .. })).filter(|&i| !p.cmds[..i].iter().any(transforms)) {
+        // First find out which fields the lines have.
+        let n = p.cmds.iter().position(|c| !streams(c)).unwrap().min(i);
+        let a = execute(db, &Program { filter: p.filter.clone(), from: p.from, to: p.to, cmds: p.cmds[..n].iter().cloned().chain([Cmd::Names]).collect() }, o, deadline, true)?;
+        let mut s = Scope::default();
+        for c in &p.cmds[..i] { s.step(c)? }
+        let mut v: Vec<String> = a.rows.iter().map(|r| String::from_utf8_lossy(&r[0].text()).into_owned()).chain(s.new.iter().cloned()).filter(|f| !f.starts_with(['_', '\0']) && s.sees(f)).collect();
+        v.sort();
+        v.dedup();
+        let Cmd::Summary { fields, .. } = &mut p.cmds[i] else { unreachable!() };
+        *fields = Some(v);
+    }
+    execute(db, &p, o, deadline, false)
 }
+/// `lookup` as calculations: the row first, then a value for every column.
+fn joined(dir: &std::path::Path, name: &str, keys: &[(String, String)], out: Option<&[(String, String)]>, new: bool, fold: bool) -> Result<Cmd, String> {
+    let cols: Vec<String> = keys.iter().map(|k| k.0.clone()).collect();
+    let t = Arc::new(table::Table::load(dir, name, &cols, fold)?);
+    let out = out.map_or_else(|| t.columns.iter().filter(|c| !cols.contains(c)).map(|c| (c.clone(), c.clone())).collect(), |o| o.to_vec());
+    let field = |f: &str| E::Field(f.into(), 0);
+    let mut set = vec![("\0row".to_string(), E::Find(t.clone(), keys.iter().map(|k| field(&k.1)).collect()))];
+    for (c, f) in out {
+        if f.starts_with('_') || f.is_empty() { return Err(format!("lookup: the name `{f}` is not possible; use `as`")) }
+        let cell = E::Cell(t.clone(), t.column(&c).map_err(|e| format!("lookup: {name}: {e}"))?, field("\0row").into());
+        set.push((f.clone(), if new { E::Call(eval::F::Coalesce, vec![field(&f), cell], 0) } else { cell }));
+    }
+    Ok(Cmd::Eval { set, lenient: true })
+}
+/// Commands that look at one line at a time.
+fn streams(c: &Cmd) -> bool { matches!(c, Cmd::Where(_) | Cmd::Search(_) | Cmd::Eval { .. } | Cmd::Rename(_) | Cmd::Fields { .. } | Cmd::Table(_) | Cmd::Fill(_)) }
 
 /// Which fields a command sees, as long as rows are lines.
 #[derive(Default)]
@@ -1512,7 +1614,8 @@ impl Scope {
     }
 }
 
-fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> Result<Answer, String> {
+/// `inner`: this is a step of another search.
+fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inner: bool) -> Result<Answer, String> {
     let mut ans = Answer { damaged: db.damaged(), ..Default::default() };
     // --- commands that look at one line at a time run inside the cells
     let (mut names, mut scope) = (Names::default(), Scope::default());
@@ -1522,7 +1625,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
     let mut stored = vec![prog.filter.clone()];
     let mut split = 0;
     for c in &prog.cmds {
-        if !matches!(c, Cmd::Where(_) | Cmd::Search(_) | Cmd::Eval { .. } | Cmd::Rename(_) | Cmd::Fields { .. } | Cmd::Table(_) | Cmd::Fill(_)) { break }
+        if !streams(c) { break }
         let seen = |n: &str, s: &Scope| s.sees(n);
         match c {
             Cmd::Where(e) | Cmd::Search(e) => {
@@ -1572,7 +1675,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
 
     // --- units
     let own: Vec<Option<Arc<Core>>> = db.parts.iter().map(|p| p.as_ref().ok().map(|s| s.core())).collect();
-    let mut job = Job { parts: own, tails: vec![], units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline, o };
+    let mut job = Job { parts: own, tails: vec![], units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline, progress: None, o };
     let (p0, p1) = positions(&filter);
     let needs_pos = names.v.iter().any(|n| n == "_pos") || shown.iter().any(|n| n == "_pos");
     let builtin = o.defs.time.is_none();
@@ -1621,7 +1724,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
             if a.is_none() || b.is_none() {
                 let (x, y) = if known { (job.units.iter().filter_map(|u| u.times).map(|t| t.0).min(), job.units.iter().filter_map(|u| u.times).map(|t| t.1).max()) } else {
                     let agg = |f, name: &str| Agg { f, field: Some("_time".into()), name: name.into() };
-                    let r = execute(db, &Program { filter: prog.filter.clone(), from: prog.from, to: prog.to, cmds: prog.cmds[..i].iter().cloned().chain([Cmd::Stats { aggs: vec![agg(Func::Min, "a"), agg(Func::Max, "b")], by: vec![] }]).collect() }, o, deadline)?;
+                    let r = execute(db, &Program { filter: prog.filter.clone(), from: prog.from, to: prog.to, cmds: prog.cmds[..i].iter().cloned().chain([Cmd::Stats { aggs: vec![agg(Func::Min, "a"), agg(Func::Max, "b")], by: vec![] }]).collect() }, o, deadline, true)?;
                     let t = |i: usize| if let Some(V::Time(t)) = r.rows.first().map(|r| &r[i]) { Some(*t) } else { None };
                     (t(0), t(1))
                 };
@@ -1651,6 +1754,22 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
     }
     let plan = Plan { names: names.v, calc: names.calc, defs: o.defs.clone(), time_field, time_col, filter: filters, time, agg, sort, limit, dedup };
     let all: Vec<usize> = (0..job.units.len()).collect();
+    if matches!(rest.first(), Some(Cmd::Names)) {
+        let (r, bad) = job.run(&all, usize::MAX, || (FxHashSet::<Vec<u8>>::default(), BTreeSet::<String>::new()), |w, (seen, out), u| {
+            let job = w.job;
+            w.frames(&plan, u, &mut |f| {
+                let skel = match &f.src { Src::Group(g) => f.view().skel(*g), Src::Text(l) => &l.skel };
+                if !seen.contains(skel) && job.select(&plan, &job.units[u], f).is_some() { seen.insert(skel.to_vec()); out.extend(plan.defs.resolve(skel).into_iter().map(|x| x.0)) }
+            });
+            0
+        });
+        job.check();
+        if let Some(Err(e)) = job.why.lock().unwrap().take() { return Err(e) }
+        ans.damaged.extend(bad.into_iter().map(|b| b.1));
+        ans.rows = r.into_iter().flat_map(|x| x.1).map(|n| vec![V::Str(n.into_bytes())]).collect();
+        return Ok(ans);
+    }
+    if let (Some(f), false) = (&o.progress, inner) { job.progress = Some((f.clone(), AtomicUsize::new(0))) }
     let mut table;
     if let Some(a) = &plan.agg {
         let (mut r, bad) = job.run(&all, usize::MAX, Groups::default, |w, out, u| {
@@ -1684,8 +1803,19 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
         done = 1;
     } else {
         let enough = if plan.sort.is_empty() && plan.dedup.is_none() { plan.limit } else { usize::MAX };
+        // Sorted by time with a limit: read the cells with the best times first, and skip those that cannot have better ones.
+        let by_time = match plan.sort.first() { Some(&(i, desc)) if plan.limit < usize::MAX && !timed && builtin && carry[i] == "_time" => Some((i, desc)), _ => None };
+        // As if later were always better.
+        let turn = |desc: bool, t: i64| if desc { t } else { t.saturating_neg() };
+        let best = |u: usize, desc: bool| job.units[u].times.map_or(i64::MAX, |(a, b)| if a > b { i64::MIN } else { turn(desc, if desc { b } else { a }) });
+        let mut all = all;
+        if let Some((_, desc)) = by_time { all.sort_by_key(|&u| std::cmp::Reverse(best(u, desc))) }
+        // The best times so far, the worst of them on top.
+        let top: Mutex<BinaryHeap<std::cmp::Reverse<i64>>> = Mutex::new(BinaryHeap::new());
         let (r, bad) = job.run(&all, enough, || (Vec::<Row>::new(), 0), |w, (out, last), u| {
             let job = w.job;
+            // Equal times may still be decided by another field or by the order of arrival.
+            if let Some((_, desc)) = by_time { let t = top.lock().unwrap(); if t.len() >= plan.limit && t.peek().is_none_or(|x| best(u, desc) < x.0) { return 0 } }
             job.read.fetch_add(1, Relaxed);
             let mut rows: Vec<Row> = vec![];
             w.frames(&plan, u, &mut |f| {
@@ -1708,6 +1838,10 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
                 rows.extend(idx.iter().map(|&r| Row { v: get.iter().map(|g| g.v(r as usize)).collect(), at: Some(At { unit: u as u32, group, row: match &f.src { Src::Text(l) => l.nos[r as usize], _ => r }, line: f.line(r as usize) }) }));
             });
             order(&mut rows, &plan);
+            if let Some((i, desc)) = by_time {
+                let mut t = top.lock().unwrap();
+                for r in &rows { if let V::Time(x) = r.v[i] { t.push(std::cmp::Reverse(turn(desc, x))); if t.len() > plan.limit { t.pop(); } } }
+            }
             let n = rows.len();
             let before = out.len();
             out.append(&mut rows);
@@ -1750,6 +1884,8 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>) -> R
                 table.pick(&at);
             }
             c => {
+                let all;
+                let c = if let Cmd::Summary { n, fields: None } = c { all = Cmd::Summary { n: *n, fields: Some(table.names.iter().filter(|f| !f.starts_with('_')).cloned().collect()) }; &all } else { c };
                 let mut n = Names::default();
                 let a = agg_plan(c, &mut n, o.tz, span).unwrap();
                 let g = table.group(&a, &n.v)?;
@@ -1782,7 +1918,7 @@ fn present(job: &Job, t: &mut Table, shown: Vec<String>) -> Vec<String> {
     if pos || raw { for (i, r) in t.rows.iter().enumerate() { let a = r.at.unwrap(); by.entry(a.unit as usize).or_default().push((i, a)) } }
     let units: Vec<usize> = by.keys().copied().collect();
     // The rows were found already: finish them even if the time is up.
-    let quiet = Job { parts: job.parts.clone(), tails: job.tails.clone(), units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline: None, o: job.o };
+    let quiet = Job { parts: job.parts.clone(), tails: job.tails.clone(), units: vec![], stop: AtomicBool::new(false), why: Mutex::new(None), held: AtomicUsize::new(0), bytes: AtomicU64::new(0), read: AtomicUsize::new(0), untimed: AtomicU64::new(0), deadline: None, progress: None, o: job.o };
     let (r, bad) = quiet.run(&units, usize::MAX, Vec::<(usize, V, V)>::new, |w, out, u| {
         let rows = &by[&u];
         let unit = &job.units[u];

@@ -2,7 +2,7 @@
 //!
 //! A condition is yes, no or unknown (1, 0, 2); it is unknown if a field that it needs is missing.
 //! Any other expression is a value. The parser keeps the two apart, as SPL does.
-use crate::{codec::parse_int, fields::{parse_when, zone_offset}, search::V, spl::*};
+use crate::{codec::parse_int, fields::{parse_when, zone_offset}, search::V, spl::*, table::Table};
 use regex::bytes::Regex;
 use std::{cmp::Ordering, sync::Arc};
 
@@ -53,6 +53,9 @@ pub enum E {
     /// All groups of a regular expression packed into one text, and one group of it, else the second value.
     Groups(Box<E>, Arc<Regex>),
     Group(usize, Box<E>, Box<E>),
+    /// Row of a table that has these values, and a column of the row whose number the expression gives.
+    Find(Arc<Table>, Vec<E>),
+    Cell(Arc<Table>, usize, Box<E>),
     /// Start of the interval that holds a number or a time: length and origin, in billionths or in milliseconds.
     Floor(Box<E>, Span),
 }
@@ -67,6 +70,12 @@ fn address(v: &[u8]) -> Option<(bool, u128)> {
     }
 }
 impl Net {
+    pub fn addr(&self) -> u128 { self.addr }
+    pub fn bits(&self) -> u32 { self.mask.count_ones() }
+    /// Same family and length?
+    pub fn like(&self, o: &Net) -> bool { self.v6 == o.v6 && self.mask == o.mask }
+    /// Start of the network of this length that holds the address.
+    pub fn cut(&self, a: &Net) -> Option<u128> { (self.v6 == a.v6).then_some(a.addr & self.mask) }
     pub fn parse(s: &[u8]) -> Option<Net> {
         let i = s.iter().position(|&c| c == b'/').unwrap_or(s.len());
         let (v6, addr) = address(&s[..i])?;
@@ -137,17 +146,17 @@ impl E {
     fn kids(&self) -> Vec<&E> {
         match self {
             E::Null | E::Bool(_) | E::Lit(_) | E::Field(..) => vec![],
-            E::And(v) | E::Or(v) | E::Call(_, v, _) => v.iter().collect(),
+            E::And(v) | E::Or(v) | E::Call(_, v, _) | E::Find(_, v) => v.iter().collect(),
             E::Cmp(_, a, b) | E::Bin(_, a, b) | E::Group(_, a, b) => vec![a, b],
-            E::Not(a) | E::Neg(a) | E::Glob(a, _) | E::Regex(a, _) | E::Net(a, _) | E::Subst(a, ..) | E::Groups(a, _) | E::Floor(a, _) => vec![a],
+            E::Not(a) | E::Neg(a) | E::Glob(a, _) | E::Regex(a, _) | E::Net(a, _) | E::Subst(a, ..) | E::Groups(a, _) | E::Floor(a, _) | E::Cell(_, _, a) => vec![a],
         }
     }
     fn kids_mut(&mut self) -> Vec<&mut E> {
         match self {
             E::Null | E::Bool(_) | E::Lit(_) | E::Field(..) => vec![],
-            E::And(v) | E::Or(v) | E::Call(_, v, _) => v.iter_mut().collect(),
+            E::And(v) | E::Or(v) | E::Call(_, v, _) | E::Find(_, v) => v.iter_mut().collect(),
             E::Cmp(_, a, b) | E::Bin(_, a, b) | E::Group(_, a, b) => vec![a, b],
-            E::Not(a) | E::Neg(a) | E::Glob(a, _) | E::Regex(a, _) | E::Net(a, _) | E::Subst(a, ..) | E::Groups(a, _) | E::Floor(a, _) => vec![a],
+            E::Not(a) | E::Neg(a) | E::Glob(a, _) | E::Regex(a, _) | E::Net(a, _) | E::Subst(a, ..) | E::Groups(a, _) | E::Floor(a, _) | E::Cell(_, _, a) => vec![a],
         }
     }
     pub fn fields(&self, f: &mut dyn FnMut(&str, usize)) { if let E::Field(n, i) = self { f(n, *i) } self.kids().into_iter().for_each(|k| k.fields(f)) }
@@ -237,6 +246,13 @@ impl E {
                 }
                 other.val(g)
             }
+            E::Find(t, k) => {
+                let k: Vec<V> = k.iter().map(|e| e.val(g)).collect();
+                if k.iter().any(|v| v.is_null()) { return V::Null }
+                let k: Vec<Vec<u8>> = k.iter().map(|v| v.text()).collect();
+                t.find(&k.iter().map(|v| &v[..]).collect::<Vec<_>>()).map_or(V::Null, |r| V::Num(Num::I(r as i64)))
+            }
+            E::Cell(t, c, r) => match r.val(g) { V::Num(Num::I(r)) => { let v = t.cell(r as u32, *c); if v.is_empty() { V::Null } else { V::Str(v.to_vec()) } } _ => V::Null },
             E::Floor(e, Span::Time(s, o)) => match e.val(g) { V::Time(t) => V::Time((t - o).div_euclid(*s) * s + o), v => v.num().and_then(|x| x.nano()).map_or(V::Null, |x| V::Num(Num::exact((x - *o as i128 * (NANO / 1000)).div_euclid(*s as i128 * (NANO / 1000)) * (*s as i128 * (NANO / 1000)) + *o as i128 * (NANO / 1000)))) },
             E::Floor(e, Span::Num(s)) => match e.val(g).num() { None => V::Null, Some(x) => match x.nano() { Some(x) => V::Num(Num::exact(x.div_euclid(*s) * s)), None => { let s = *s as f64 / 1e9; num((x.f64() / s).floor() * s) } } },
             E::Call(f, a, tz) => call(*f, a, *tz, g),

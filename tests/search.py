@@ -1,5 +1,5 @@
 """Random searches compared with a plain Python evaluation of the same log, sealed, unsealed and half of each."""
-import datetime as dt, json, math, random, re, socket, subprocess, sys, tempfile, time
+import datetime as dt, ipaddress, json, math, random, re, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 B = "target/release/hounddb"; d = tempfile.mkdtemp(); seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1; rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 400
@@ -296,7 +296,40 @@ def folded(i):
         if " " in w: g = lambda x: w.lower().encode() + b" " in x[0].lower() + b" "
     w = [[x[3]] for x in L if g(x)]
     return f"{q} | table _pos", lambda a: differ(a, [[Fraction(p[0])] for p in w]), ("--ignore-case",)
-todo = [(folded if i % 10 == 9 else calc if i % 2 else case)(i) for i in range(rounds)]
+# --- the newest rows, tables from a file, a summary of all fields
+import csv, os
+os.mkdir(f"{d}/lookups"); T1 = {}; T2 = [(ipaddress.ip_network(n), n, k) for n, k in (("10.0.0.0/16", "all"), ("10.0.1.0/24", "one"), ("10.0.1.128/25", "half"), ("10.0.2.7/32", "host"))]
+with open(f"{d}/lookups/who.csv", "w", newline="", encoding="utf-8") as f:
+    w = csv.writer(f); w.writerow(["name", "team", "note"])
+    for i, u in enumerate(users):
+        if i % 3: T1[u] = ("t" + str(i % 5), "" if i % 4 == 0 else 'a, "b"\n' + u); w.writerow([u, *T1[u]]); w.writerow([u, "second", "x"])
+with open(f"{d}/lookups/nets.csv", "w", newline="") as f: w = csv.writer(f); w.writerow(["net", "kind"]); w.writerows((n, k) for _, n, k in T2)
+def net(ip): return next((k for n, _, k in reversed(T2) if ipaddress.ip_address(ip) in n), None) if ip else None
+def more_cases(i):
+    q, f = expr(2); rows = [x for x in L if f(x)]; k = r.random(); opt = ("--lookups", f"{d}/lookups")
+    if k < .4:
+        n = r.choice([1, 5, 100, 3000]); up = r.random() < .3; second = r.random() < .3; h = [x for x in rows if x[2] is not None]
+        if r.random() < .5:
+            q += ' | where ip = "10.0.1.7" OR n > 500'; keep = lambda x: x[1].get("ip") == "10.0.1.7" or (num(x[1].get("n")) or 0) > 500
+            h = [x for x in h if keep(x)]; rows = [x for x in rows if keep(x)]
+        h.sort(key=lambda x: x[2] if up else -x[2]); w = [[Fraction(x[3])] for x in (h + [x for x in rows if x[2] is None])[:n]]
+        return f"{q} | sort {'' if up else '-'}_time | head {n} | table _pos" if r.random() < .5 else f"{q} | sort {n} {'' if up else '-'}_time | table _pos", lambda a: differ(a, w), opt
+    if k < .7:
+        new = r.random() < .5; get = lambda x: T1.get(x[1].get("user"), (None, None)); v = lambda s: settle(s) if s else None
+        w = [[x[1].get("event") if new and x[1].get("event") else v(get(x)[0]), v(get(x)[1]), net(x[1].get("ip"))] for x in rows]
+        return f"{q} | lookup who name as user OUTPUT{'NEW' if new else ''} team as event, note | lookup nets.csv net as ip | table event note kind", lambda a: differ(a, w), opt
+    fs = sorted({n for x in rows for n in x[1]})
+    if r.random() < .3: q += " | rename user as who | eval two=2 | fields - ip"; rows = [(b, {("who" if a == "user" else a): c for a, c in e.items() if a != "ip"} | {"two": "2"}, t, p) for b, e, t, p in rows]; fs = sorted({n for x in rows for n in x[1]})
+    def summary(a):
+        if [x[0] for x in a["rows"]] != fs: return f"{[x[0] for x in a['rows']]}\n{fs}"
+        for x in a["rows"]:
+            v = [e[1][x[0]] for e in rows if x[0] in e[1]]; g = {}; n = [num(s) for s in v if num(s) is not None]
+            for s in v: g[s] = g.get(s, 0) + 1
+            w = [x[0], len(v), len(g) if x[3] else x[2], x[3], max(v, key=order), sum(n) / len(n) if n else None, min(v, key=order), len(n)]
+            if not all(same(p, q) if isinstance(q, (str, type(None))) else same(p, Fraction(q)) for p, q in zip(x[1:8], w[1:])) or abs(x[2] - len(g)) > len(g) * .08 or not x[3] and len(g) < 5000: return f"{x[:8]}\n{w} {len(g)}"
+            if x[3] and json.loads(x[8]) != [{"value": s, "count": c} for s, c in sorted(g.items(), key=lambda y: (-y[1], y[0].encode()))[:3]]: return f"{x[8]}"
+    return f"{q} | fieldsummary maxvals=3", summary, opt
+todo = [(folded if i % 10 == 9 else more_cases if i % 10 in (3, 7) else calc if i % 2 else case)(i) for i in range(rounds)]
 with ThreadPoolExecutor(4) as ex:
     bad = [e for e in ex.map(lambda c: one(c[0], STORES, c[1], c[2]), todo) if e]
 if bad: print(len(bad), "of", rounds, "differ"); print("\n\n".join(bad[:4])); sys.exit(1)

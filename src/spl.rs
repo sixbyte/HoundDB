@@ -171,7 +171,7 @@ impl Expr {
 }
 /// `Values` and `List` hold the largest number of values shown, 0 for all; `Perc` holds thousandths of a percent.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Func { Count, Sum, Avg, Min, Max, Dc, Values(u32), List(u32), First, Last, Earliest, Latest, Perc(u32), Range, Mode, /** of a sample or of everything, and its root */ Var { all: bool, root: bool } }
+pub enum Func { Count, Sum, Avg, Min, Max, Dc, Values(u32), List(u32), First, Last, Earliest, Latest, Perc(u32), Range, Mode, /** everything about a field, with this many values */ Summary(u32), /** of a sample or of everything, and its root */ Var { all: bool, root: bool } }
 impl Func {
     fn parse(f: &str) -> Option<Func> {
         Some(match f {
@@ -202,6 +202,13 @@ pub enum Cmd {
     Table(Vec<String>),
     /// `fillnull` for all columns.
     Fill(V),
+    /// Fields by the row of a table: columns to search and the fields with the values; columns to add and their names.
+    /// `new`: only where the field has no value yet.
+    Lookup { table: String, keys: Vec<(String, String)>, out: Option<Vec<(String, String)>>, new: bool },
+    /// One row about every field; None: all fields there are.
+    Summary { n: u32, fields: Option<Vec<String>> },
+    /// The names of all fields in the selected lines. Not part of the language.
+    Names,
     /// Keep the first `n` rows of every combination of values; `empty`: also those without a value.
     Dedup { n: usize, fields: Vec<String>, empty: bool },
     Fields { remove: bool, names: Vec<String> },
@@ -627,6 +634,28 @@ pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
                 let e = E::Regex(E::Field(field, 0).into(), eval::regex(&String::from_utf8_lossy(&eval::unquote(&p)))?);
                 Cmd::Where(Expr::Calc(if op == Op::Eq { e } else { E::Not(e.into()) }))
             }
+            "lookup" => {
+                let table = q.field()?;
+                let pairs = |q: &mut P| -> R<Vec<(String, String)>> {
+                    let mut v = vec![];
+                    while q.peek().is_some() && !["output", "outputnew"].iter().any(|w| matches!(q.peek(), Some(K::Word(x)) if x.eq_ignore_ascii_case(w))) {
+                        let a = q.field()?;
+                        let b = if q.iword("as") { q.field()? } else { a.clone() };
+                        v.push((a, b));
+                        q.eat(&K::Comma);
+                    }
+                    if v.is_empty() { q.err("a column of the table") } else { Ok(v) }
+                };
+                let keys = pairs(&mut q)?;
+                let new = q.iword("outputnew");
+                let out = if new || q.iword("output") { Some(pairs(&mut q)?) } else { None };
+                Cmd::Lookup { table, keys, out, new }
+            }
+            "fieldsummary" => {
+                let mut n = 10;
+                if let Some(v) = q.option("maxvals")? { n = v.parse().ok().filter(|&n| n <= 1000).ok_or("fieldsummary: maxvals needs a number up to 1000")? }
+                Cmd::Summary { n, fields: if q.peek().is_some() { Some(q.list()?) } else { None } }
+            }
             "dedup" => {
                 let (mut n, mut fields, mut empty, mut keys) = (1, vec![], false, vec![]);
                 if let Ok(x) = q.number() { n = x }
@@ -679,8 +708,8 @@ pub fn parse(s: &str, now: i64, tz: i64) -> R<Program> {
                 Cmd::Sort { n: if n == 0 { usize::MAX } else { n }, keys }
             }
             "head" => { let n = if let Some(v) = q.option("limit")? { v.parse().map_err(|_| "head: limit needs a number")? } else if q.peek().is_none() { 10 } else { q.number()? }; Cmd::Head(n) }
-            "lookup" | "eventstats" | "streamstats" | "join" | "append" => return Err(format!("the command `{low}` is planned but not available yet")),
-            _ => return Err(format!("unknown command `{name}`; available: search, where, eval, rex, regex, bin, dedup, rename, fields, table, fillnull, stats, timechart, top, rare, sort, head")),
+            "eventstats" | "streamstats" | "join" | "append" => return Err(format!("the command `{low}` is planned but not available yet")),
+            _ => return Err(format!("unknown command `{name}`; available: search, where, eval, rex, regex, bin, dedup, rename, fields, table, fillnull, lookup, fieldsummary, stats, timechart, top, rare, sort, head")),
         };
         g.cmds.push(cmd);
         q.end()?;
