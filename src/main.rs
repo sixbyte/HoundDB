@@ -1,4 +1,4 @@
-use hounddb::{db::*, feed, server};
+use hounddb::{db::*, feed, fields, search, server};
 use std::{io::Write, path::Path, sync::{atomic::AtomicBool, Arc}, time::{Duration, Instant}};
 
 fn die(e: impl std::fmt::Display) -> ! { eprintln!("error: {e}"); std::process::exit(1) }
@@ -24,7 +24,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let num = |i: usize, d: f64| a.get(i).map_or(d, |x| x.parse().unwrap_or_else(|_| die(format!("bad number: {x}"))));
     match (a.get(1).map(|s| s.as_str()), a.len()) {
-        (Some("ingest"), 4..) => { Writer::open(Path::new(&a[3]), (num(4, 16.0) * 1048576.0) as usize).unwrap_or_else(|e| die(e)).ingest(Path::new(&a[2])).unwrap_or_else(|e| die(e)); }
+        (Some("ingest"), 4..) => { Writer::open(Path::new(&a[3]), (num(4, 16.0) * 1048576.0) as usize).and_then(|mut w| { if a.len() > 5 { w.threads = num(5, 1.0) as usize } w.ingest(Path::new(&a[2])) }).unwrap_or_else(|e| die(e)); }
         (Some("serve"), 4..) => {
             let l = std::net::TcpListener::bind(&a[3]).unwrap_or_else(|e| die(e));
             let cfg = server::Cfg { part: (num(4, 128.0) * 1048576.0) as u64, cell: (num(5, 16.0) * 1048576.0) as usize, age: Duration::from_secs_f64(num(6, 60.0)), fan: num(7, 8.0) as usize };
@@ -84,6 +84,45 @@ fn main() {
             println!("count {}={}: {n} cells_opened={o} {s}", a[3], a[4]);
             report(&bad);
         }
+        (Some("search"), 4..) => {
+            let mut o = search::Options::default();
+            let (mut json, mut time, mut defs) = (false, false, None);
+            let mut it = a[4..].iter();
+            while let Some(k) = it.next() {
+                let mut v = || it.next().unwrap_or_else(|| die(format!("{k} needs a value"))).as_str();
+                let n = |v: &str| v.parse::<f64>().ok().filter(|x| *x >= 0.0).unwrap_or_else(|| die(format!("bad number: {v}")));
+                match &k[..] {
+                    "--json" => json = true,
+                    "--time" => time = true,
+                    "--fields" => defs = Some(v().to_string()),
+                    "--threads" => o.threads = n(v()) as usize,
+                    "--limit" => o.max_rows = match n(v()) as usize { 0 => usize::MAX, n => n },
+                    "--timeout" => o.timeout = Some(Duration::from_secs_f64(n(v()))),
+                    "--now" => { let t = v(); o.now = fields::parse_when(t.as_bytes()).unwrap_or_else(|| die(format!("bad time: {t}"))) }
+                    "--tz" => { let t = v(); o.tz = fields::zone_offset(t).unwrap_or_else(|| die(format!("bad offset: {t}; use for example +09:00"))) }
+                    _ => die(format!("unknown option {k}")),
+                }
+            }
+            // A file next to the data describes it for every search.
+            let file = defs.as_ref().map_or(Path::new(&a[2]).join("fields.conf"), |f| f.into());
+            match std::fs::read_to_string(&file) {
+                Ok(t) => o.defs = fields::Defs::parse(&t).unwrap_or_else(|e| die(format!("{}: {e}", file.display()))),
+                Err(e) => if defs.is_some() || e.kind() != std::io::ErrorKind::NotFound { die(format!("{}: {e}", file.display())) },
+            }
+            let run = || Db::open(Path::new(&a[2])).and_then(|db| search::search(&db, &a[3], &o)).unwrap_or_else(|e| die(e));
+            let r = if time {
+                let mut last = None;
+                let mut t: Vec<f64> = (0..11).map(|_| { let t = Instant::now(); last = Some(run()); t.elapsed().as_secs_f64() * 1e3 }).collect();
+                t.sort_by(|a, b| a.total_cmp(b));
+                eprintln!("time={:.2}ms", t[5]);
+                last.unwrap()
+            } else { run() };
+            std::io::stdout().lock().write_all(&if json { r.json().into_bytes() } else { r.tsv() }).unwrap_or_else(|e| die(e));
+            eprintln!("rows={} cells={}/{} bytes={}{}{}", r.rows.len(), r.cells_read, r.cells, r.bytes_read, if r.truncated { " TRUNCATED: there are more rows, see --limit" } else { "" }, if r.untimed > 0 { format!(" lines without a time, left out: {}", r.untimed) } else { String::new() });
+            if let Some(s) = r.stopped { eprintln!("INCOMPLETE: {s}") }
+            report(&r.damaged);
+            if !r.complete() { std::process::exit(2) }
+        }
         (Some("scrub"), 3..) => {
             let (n, fixed, bad) = scrub(Path::new(&a[2]), a.get(3).map(Path::new)).unwrap_or_else(|e| die(e));
             println!("scrub: files={n} repaired={} damaged={}", fixed.len(), bad.len());
@@ -108,7 +147,7 @@ fn main() {
             println!("generation={} parts={} rows={} raw={} stored={} next_wal={} clients={:?}", m.gen, m.parts.len(), m.parts.iter().map(|p| p.rows).sum::<u64>(), m.parts.iter().map(|p| p.raw).sum::<u64>(), m.parts.iter().flat_map(|p| &p.files).map(|f| f.1).sum::<u64>(), m.next_wal, m.clients);
         }
         _ => die("usage:
-  ingest <log> <store> [cell_mb]                         append a file as one atomic part
+  ingest <log> <store> [cell_mb] [threads]               append a file as one atomic part (2 threads by default)
   serve  <store> <addr> [part_mb] [cell_mb] [max_age_s] [merge_fan]
                                                          receive batches with durable acknowledgements
   send   <addr> <client_id> <log> [batch_kb] [window]
@@ -116,6 +155,8 @@ fn main() {
   tail   <addr> [position|end] [store_id]                print a feed from a position on and keep following it
   merge  <store> [fan]                                   join adjacent parts until none are left to join
   find   <store> <text>.. | count <store> <key> <value>
+  search <store> <search> [--json] [--fields file] [--tz +09:00] [--now time] [--limit rows] [--timeout s] [--threads n] [--time]
+                                                         filter and aggregate with an SPL-like language, see docs/search.md
   verify <log> <store> | dump <store> | info <store> | scrub <store> [replica]"),
     }
 }

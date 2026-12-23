@@ -15,6 +15,7 @@ python3 tests/kill.py 1
 echo "== feed"; python3 tests/feed.py 1
 echo "== receiving"; python3 bench/receive.py
 echo "== boundaries"; python3 tests/boundary.py; python3 tests/order.py
+echo "== random searches"; for i in 1 2 3; do python3 tests/search.py $i 400; done
 echo "== merging"; python3 bench/merge.py data/signin.log 192.0.2.99 deadbeef-0000-4000-8000-00000000beef 198.51.100.77
 echo "== search"
 $R find db/signin 198.51.100.77 deadbeef-0000-4000-8000-00000000beef u00042@corp.example.co.jp 192.0.2.99
@@ -25,4 +26,5 @@ check() { a=$(grep -F "$2" data/$1.log | sort | md5sum); b=$(SHOW=1 $R find db/$
 check signin 198.51.100.77; check signin deadbeef-0000-4000-8000-00000000beef; check signin u00042@corp.example.co.jp
 check proxy cdn-update-check.badsite.test; check proxy $BAD; check proxy u00042
 echo "== Parquet + zstd (DuckDB)"; python3 bench/parquet.py
+echo "== aggregations, HoundDB and DuckDB"; python3 bench/search.py 1 4
 echo "== CPU and memory"; python3 bench/resources.py

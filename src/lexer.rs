@@ -99,6 +99,14 @@ pub fn lex(line: &[u8], skel: &mut Vec<u8>, toks: &mut Vec<(u32, u32)>) -> Lexed
     out
 }
 
+/// Like `lex`, for lines that contain the byte used to mark holes as well. It is then taken for another
+/// control character, so that such a line is stored raw but can still be searched.
+pub fn lex_any(line: &[u8], skel: &mut Vec<u8>, toks: &mut Vec<(u32, u32)>) {
+    if memchr::memchr(HOLE, line).is_none() { lex(line, skel, toks); return }
+    let l: Vec<u8> = line.iter().map(|&c| if c == HOLE { HOLE + 1 } else { c }).collect();
+    lex(&l, skel, toks);
+}
+
 /// Fast path: check a line against a known clean skeleton instead of building a new one.
 /// Accepts only lines for which `lex` would return the same skeleton and tokens.
 #[inline]
