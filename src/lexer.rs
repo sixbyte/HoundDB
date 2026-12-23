@@ -1,0 +1,209 @@
+//! Splits a log line into a skeleton (fixed structure) and variable tokens.
+//! No log-format configuration: only quoting, delimiters and ISO-8601 timestamps are known.
+
+pub const HOLE: u8 = 1;
+
+const fn delims() -> [bool; 256] {
+    let mut t = [false; 256];
+    let d = b" \t,{}[]():=/?&;|<>\"";
+    let mut i = 0;
+    while i < d.len() {
+        t[d[i] as usize] = true;
+        i += 1;
+    }
+    t
+}
+static DELIM: [bool; 256] = delims();
+pub fn is_delim(c: u8) -> bool { DELIM[c as usize] }
+/// The delimiter-free pieces of a value. These are the units of search.
+pub fn pieces(v: &[u8]) -> impl Iterator<Item = &[u8]> { v.split(|&c| DELIM[c as usize]).filter(|p| !p.is_empty()) }
+/// Does `t` occur in `v` with a delimiter or the edge of `v` on both sides?
+pub fn holds(v: &[u8], t: &[u8]) -> bool {
+    memchr::memmem::find_iter(v, t).any(|i| (i == 0 || is_delim(v[i - 1]) || is_delim(t[0])) && (i + t.len() == v.len() || is_delim(v[i + t.len()]) || is_delim(t[t.len() - 1])))
+}
+/// Lines with this many tabs are tab-separated: fields may contain spaces and quotes.
+const TABS: usize = 4;
+fn tabbed(l: &[u8]) -> bool { memchr::memchr_iter(b'\t', l).take(TABS).count() == TABS }
+
+/// A skeleton split at its holes, ready for `lex_as`.
+pub struct Shape { lits: Vec<Vec<u8>>, tabs: bool }
+impl Shape { pub fn new(skel: &[u8]) -> Shape { Shape { lits: skel.split(|&c| c == HOLE).map(|x| x.to_vec()).collect(), tabs: tabbed(skel) } } }
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum Lexed {
+    /// Cannot be represented: store the line raw.
+    Raw,
+    /// Valid, but contains an unpaired quote, so the skeleton must not drive `lex_as`.
+    Odd,
+    Clean,
+}
+
+/// Appends the skeleton to `skel` and token ranges (relative to `line`) to `toks`.
+/// Quoted strings followed by ':' are treated as keys and belong to the skeleton.
+#[inline]
+pub fn lex(line: &[u8], skel: &mut Vec<u8>, toks: &mut Vec<(u32, u32)>) -> Lexed {
+    let mut out = Lexed::Clean;
+    let n = line.len();
+    let mut i = 0;
+    if tabbed(line) {
+        for f in line.split(|&c| c == b'\t') {
+            if i > 0 { skel.push(b'\t') }
+            skel.push(HOLE);
+            toks.push((i as u32, (i + f.len()) as u32));
+            i += f.len() + 1;
+        }
+        return out;
+    }
+    while i < n {
+        let c = line[i];
+        if c == HOLE {
+            return Lexed::Raw;
+        }
+        if c == b'"' {
+            let mut j = i + 1;
+            while j < n && line[j] != b'"' {
+                j += if line[j] == b'\\' { 2 } else { 1 };
+            }
+            if j >= n {
+                out = Lexed::Odd;
+                skel.push(c);
+                i += 1;
+                continue;
+            }
+            if j + 1 < n && line[j + 1] == b':' {
+                if line[i..=j].contains(&HOLE) {
+                    return Lexed::Raw;
+                }
+                skel.extend_from_slice(&line[i..=j]);
+            } else {
+                skel.extend_from_slice(&[b'"', HOLE, b'"']);
+                toks.push((i as u32 + 1, j as u32));
+            }
+            i = j + 1;
+        } else if DELIM[c as usize] {
+            skel.push(c);
+            i += 1;
+        } else {
+            let s = i;
+            if n - i >= 24 && line[i + 23] == b'Z' && parse_time(&line[i..i + 24]).is_some() {
+                i += 24;
+            } else {
+                while i < n && !DELIM[line[i] as usize] {
+                    i += 1;
+                }
+            }
+            skel.push(HOLE);
+            toks.push((s as u32, i as u32));
+        }
+    }
+    out
+}
+
+/// Fast path: check a line against a known clean skeleton instead of building a new one.
+/// Accepts only lines for which `lex` would return the same skeleton and tokens.
+#[inline]
+pub fn lex_as(line: &[u8], shape: &Shape, toks: &mut Vec<(u32, u32)>) -> bool {
+    let n = line.len();
+    if shape.tabs != tabbed(line) {
+        return false;
+    }
+    let lits = &shape.lits;
+    let mut i = 0;
+    for (k, l) in lits.iter().enumerate() {
+        if n - i < l.len() || &line[i..i + l.len()] != &l[..] {
+            return false;
+        }
+        i += l.len();
+        let Some(next) = lits.get(k + 1) else { break };
+        let s = i;
+        if shape.tabs {
+            i = memchr::memchr(b'\t', &line[i..]).map_or(n, |x| i + x);
+        } else if l.last() == Some(&b'"') && next.first() == Some(&b'"') {
+            while i < n && line[i] != b'"' {
+                i += if line[i] == b'\\' { 2 } else { 1 };
+            }
+            if i >= n {
+                return false;
+            }
+        } else {
+            if n - i >= 24 && line[i + 23] == b'Z' && parse_time(&line[i..i + 24]).is_some() {
+                i += 24;
+            } else {
+                while i < n && !DELIM[line[i] as usize] {
+                    i += 1;
+                }
+            }
+            // An empty or HOLE-led token would have been lexed differently.
+            if i == s || line[s] == HOLE {
+                return false;
+            }
+        }
+        toks.push((s as u32, i as u32));
+    }
+    i == n
+}
+
+fn num(b: &[u8]) -> Option<i64> {
+    let mut v = 0i64;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as i64;
+    }
+    Some(v)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` to epoch milliseconds, only if it round-trips exactly.
+pub fn parse_time(b: &[u8]) -> Option<i64> {
+    if b.len() != 24 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'.' || b[23] != b'Z' {
+        return None;
+    }
+    let (y, m, d) = (num(&b[0..4])?, num(&b[5..7])?, num(&b[8..10])?);
+    let (h, mi, s, ms) = (num(&b[11..13])?, num(&b[14..16])?, num(&b[17..19])?, num(&b[20..23])?);
+    // Exact month lengths guarantee that the value round-trips.
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let dim = [31, 28 + leap as i64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&m) || d < 1 || d > dim[m as usize - 1] || h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((((days * 24 + h) * 60 + mi) * 60 + s) * 1000 + ms)
+}
+
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
+}
+
+pub fn write_time(ms: i64, out: &mut Vec<u8>) {
+    let (y, m, d) = civil(ms.div_euclid(86_400_000));
+    let r = ms.rem_euclid(86_400_000);
+    let mut b = *b"0000-00-00T00:00:00.000Z";
+    let mut put = |at: usize, len: usize, mut v: i64| {
+        for k in (0..len).rev() {
+            b[at + k] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    };
+    put(0, 4, y);
+    put(5, 2, m);
+    put(8, 2, d);
+    put(11, 2, r / 3_600_000);
+    put(14, 2, r / 60_000 % 60);
+    put(17, 2, r / 1000 % 60);
+    put(20, 3, r % 1000);
+    out.extend_from_slice(&b);
+}

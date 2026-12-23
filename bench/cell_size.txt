@@ -1,0 +1,64 @@
+== signin cell=16MB
+raw=2179594949 rows=4472199 cells=130 skeletons/cell=1.0 raw_fallback_rows=0
+size: cells=102847350 (rules inside=162668) map=21625110 timeline=22905719 timeline_dir=2216046 summary=3053 dir=1329 total=149598607
+time: read=0.73s lex=2.09s encode=2.32s map=0.30s timeline=0.36s stream=0.05s total=5.84s => 373 MB/s on one core
+   [cpu=5.42s rss=102MB exit=0]
+verify: OK, 2179594949 bytes identical, 1730 MB/s
+find 198.51.100.77: rows=5 cells=5 cold_open=3.58ms opened=3.57ms bytes_with_open=961595 bytes_opened=960266 reads=163 
+find deadbeef-0000-4000-8000-00000000beef: rows=1 cells=1 cold_open=0.81ms opened=0.80ms bytes_with_open=809205 bytes_opened=807876 reads=57 
+find u00042@corp.example.co.jp: rows=921 cells=37 cold_open=27.53ms opened=27.51ms bytes_with_open=6928526 bytes_opened=6927197 reads=3600 
+hunt (full scan): alert=49 review=86 blocks=545 cold_open=63.74ms opened=63.72ms bytes_with_open=25123094 bytes_opened=25121765 reads=546
+hunt (rarest first): alert=49 review=75 blocks=384 cold_open=39.19ms opened=39.17ms bytes_with_open=18336744 bytes_opened=18335415 reads=385
+== proxy cell=16MB
+raw=2108793314 rows=7600000 cells=126 skeletons/cell=20.0 raw_fallback_rows=0
+size: cells=238787308 (rules inside=3098076) map=25575090 timeline=0 timeline_dir=0 summary=8 dir=1514 total=264363920
+time: read=0.72s lex=2.97s encode=7.24s map=0.34s timeline=0.00s stream=0.00s total=11.28s => 187 MB/s on one core
+   [cpu=10.88s rss=85MB exit=0]
+verify: OK, 2108793314 bytes identical, 656 MB/s
+find cdn-update-check.badsite.test: rows=7 cells=7 cold_open=8.76ms opened=8.75ms bytes_with_open=3859472 bytes_opened=3857958 reads=451 
+find bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0: rows=3 cells=3 cold_open=3.00ms opened=2.98ms bytes_with_open=1539346 bytes_opened=1537832 reads=187 
+== signin cell=32MB
+raw=2179594949 rows=4472199 cells=65 skeletons/cell=1.0 raw_fallback_rows=0
+size: cells=102641962 (rules inside=83066) map=21124170 timeline=22885284 timeline_dir=2166272 summary=2024 dir=680 total=148820392
+time: read=0.31s lex=2.21s encode=2.65s map=0.30s timeline=0.36s stream=0.05s total=5.88s => 371 MB/s on one core
+   [cpu=5.84s rss=137MB exit=0]
+find 198.51.100.77: rows=5 cells=5 cold_open=6.98ms opened=6.97ms bytes_with_open=1965710 bytes_opened=1965030 reads=162 
+find deadbeef-0000-4000-8000-00000000beef: rows=1 cells=1 cold_open=1.61ms opened=1.60ms bytes_with_open=1583456 bytes_opened=1582776 reads=56 
+find u00042@corp.example.co.jp: rows=921 cells=22 cold_open=33.08ms opened=33.06ms bytes_with_open=13537606 bytes_opened=13536926 reads=2116 
+== proxy cell=32MB
+raw=2108793314 rows=7600000 cells=63 skeletons/cell=20.0 raw_fallback_rows=0
+size: cells=224883965 (rules inside=602266) map=21672450 timeline=0 timeline_dir=0 summary=4 dir=849 total=246557268
+time: read=0.30s lex=3.13s encode=8.61s map=0.31s timeline=0.00s stream=0.00s total=12.36s => 171 MB/s on one core
+   [cpu=12.35s rss=139MB exit=0]
+find cdn-update-check.badsite.test: rows=7 cells=7 cold_open=13.42ms opened=13.41ms bytes_with_open=6503972 bytes_opened=6503123 reads=465 
+find bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0: rows=3 cells=3 cold_open=4.88ms opened=4.87ms bytes_with_open=2569776 bytes_opened=2568927 reads=174 
+== signin cell=64MB
+raw=2179594949 rows=4472199 cells=33 skeletons/cell=1.0 raw_fallback_rows=0
+size: cells=101154247 (rules inside=43111) map=20692440 timeline=22903727 timeline_dir=2215814 summary=1070 dir=424 total=146967722
+time: read=0.30s lex=2.38s encode=3.50s map=0.30s timeline=0.38s stream=0.05s total=6.92s => 315 MB/s on one core
+   [cpu=6.92s rss=207MB exit=0]
+find 198.51.100.77: rows=5 cells=5 cold_open=14.06ms opened=14.05ms bytes_with_open=3997383 bytes_opened=3996959 reads=161 
+find deadbeef-0000-4000-8000-00000000beef: rows=1 cells=1 cold_open=3.16ms opened=3.16ms bytes_with_open=3110182 bytes_opened=3109758 reads=57 
+find u00042@corp.example.co.jp: rows=921 cells=17 cold_open=48.93ms opened=48.91ms bytes_with_open=22454658 bytes_opened=22454234 reads=1703 
+== proxy cell=64MB
+raw=2108793314 rows=7600000 cells=32 skeletons/cell=20.0 raw_fallback_rows=0
+size: cells=216729332 (rules inside=320838) map=19193760 timeline=0 timeline_dir=0 summary=4 dir=435 total=235923531
+time: read=0.34s lex=3.24s encode=9.84s map=0.36s timeline=0.00s stream=0.00s total=13.78s => 153 MB/s on one core
+   [cpu=13.78s rss=242MB exit=0]
+find cdn-update-check.badsite.test: rows=7 cells=7 cold_open=25.14ms opened=25.13ms bytes_with_open=11597145 bytes_opened=11596710 reads=432 
+find bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0: rows=3 cells=3 cold_open=10.01ms opened=10.00ms bytes_with_open=4538603 bytes_opened=4538168 reads=168 
+== signin cell=128MB
+raw=2179594949 rows=4472199 cells=17 skeletons/cell=1.0 raw_fallback_rows=0
+size: cells=100415590 (rules inside=22655) map=20350560 timeline=22903464 timeline_dir=2215927 summary=1070 dir=233 total=145886844
+time: read=0.32s lex=2.37s encode=4.33s map=0.27s timeline=0.38s stream=0.05s total=7.73s => 282 MB/s on one core
+   [cpu=7.74s rss=360MB exit=0]
+find 198.51.100.77: rows=5 cells=5 cold_open=27.59ms opened=27.57ms bytes_with_open=7999686 bytes_opened=7999453 reads=163 
+find deadbeef-0000-4000-8000-00000000beef: rows=1 cells=1 cold_open=6.28ms opened=6.27ms bytes_with_open=6185584 bytes_opened=6185351 reads=55 
+find u00042@corp.example.co.jp: rows=921 cells=13 cold_open=71.67ms opened=71.61ms bytes_with_open=42503660 bytes_opened=42503427 reads=1167 
+== proxy cell=128MB
+raw=2108793314 rows=7600000 cells=16 skeletons/cell=20.0 raw_fallback_rows=0
+size: cells=206620567 (rules inside=167636) map=17676810 timeline=0 timeline_dir=0 summary=4 dir=227 total=224297608
+time: read=0.31s lex=3.23s encode=9.14s map=0.26s timeline=0.00s stream=0.00s total=12.94s => 163 MB/s on one core
+   [cpu=12.95s rss=441MB exit=0]
+find cdn-update-check.badsite.test: rows=7 cells=7 cold_open=41.25ms opened=41.23ms bytes_with_open=19849415 bytes_opened=19849188 reads=408 
+find bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0bad0: rows=3 cells=3 cold_open=16.19ms opened=16.18ms bytes_with_open=7783819 bytes_opened=7783592 reads=167 
