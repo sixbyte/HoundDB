@@ -94,19 +94,10 @@ pub fn wals(dir: &Path) -> Vec<u64> {
     v
 }
 
-/// Concatenated payloads of a receive log.
-struct Payload<'a> { recs: std::vec::IntoIter<wal::Rec<'a>>, cur: &'a [u8] }
-impl Read for Payload<'_> {
-    fn read(&mut self, o: &mut [u8]) -> std::io::Result<usize> {
-        while self.cur.is_empty() { match self.recs.next() { Some(r) => self.cur = r.data, None => return Ok(0) } }
-        let n = o.len().min(self.cur.len());
-        o[..n].copy_from_slice(&self.cur[..n]);
-        self.cur = &self.cur[n..];
-        Ok(n)
-    }
-}
+/// Up to four: every thread holds one cell in memory.
+pub fn threads() -> usize { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) }
 
-pub struct Writer { pub dir: PathBuf, pub man: Manifest, cell: usize, _lock: File }
+pub struct Writer { pub dir: PathBuf, pub man: Manifest, cell: usize, /** For encoding cells. Each one needs about 25 to 35 MB; two is the default. */ pub threads: usize, _lock: File }
 impl Writer {
     /// Take the writer lock and remove whatever an interrupted run left behind.
     pub fn open(dir: &Path, cell: usize) -> Result<Writer, String> {
@@ -118,7 +109,7 @@ impl Writer {
         lock.try_lock().map_err(|_| "another process is writing to this store".to_string())?;
         let man = Manifest::load(dir)?;
         let fresh = man.is_none();
-        let mut w = Writer { dir: dir.into(), man: man.unwrap_or_default(), cell, _lock: lock };
+        let mut w = Writer { dir: dir.into(), man: man.unwrap_or_default(), cell, threads: threads().min(2), _lock: lock };
         if fresh {
             let mut s = [0u8; 8];
             File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut s)).map_err(|e| e.to_string())?;
@@ -157,7 +148,7 @@ impl Writer {
     }
     fn add(&mut self, input: impl Read, verbose: bool) -> Built {
         let name = format!("part-{:016x}", self.man.gen + 1);
-        let b = store::build(input, &self.dir.join(&name), self.cell, self.man.seed, verbose);
+        let b = store::build(input, &self.dir.join(&name), self.cell, self.man.seed, self.threads, verbose);
         self.man.parts.push(Part { name, raw: b.raw, rows: b.rows, open_end: b.open_end, skip_merge: false, files: b.files.clone() });
         b
     }
@@ -233,14 +224,17 @@ impl Writer {
     pub fn seal(&mut self, n: u64) -> Result<Built, String> {
         assert_eq!(n, self.man.next_wal);
         let p = self.dir.join(wal::name(n));
-        let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", wal::name(n)))?;
-        let (recs, _) = wal::scan(&b, self.man.seed, false).map_err(|e| format!("{}: {e}", wal::name(n)))?;
+        let mut lines = wal::Lines::open(&p, self.man.seed).map_err(|e| format!("{}: {e}", wal::name(n)))?;
         let mut out = Built { raw: 0, rows: 0, open_end: false, files: vec![] };
-        if !recs.is_empty() {
-            for r in &recs { self.man.clients.insert(r.client, r.seq); }
-            out = self.add(Payload { recs: recs.into_iter(), cur: &[] }, false);
-            disk::sync_dir(&self.dir);
+        let before = self.man.parts.len();
+        if lines.more() { out = self.add(&mut lines, false) }
+        if let Some(e) = lines.damaged {
+            self.man.parts.truncate(before);
+            // What was built so far is not in any manifest: the next start removes it.
+            return Err(format!("{}: {e}", wal::name(n)));
         }
+        if out.rows > 0 { disk::sync_dir(&self.dir) }
+        self.man.clients.extend(lines.clients);
         let next = self.dir.join(wal::name(n + 1));
         if !next.exists() { F::create(&next, false).finish(); disk::sync_dir(&self.dir) }
         self.man.next_wal = n + 1;
@@ -260,7 +254,7 @@ pub fn merge_parts(dir: &Path, src: &[Part], name: &str) -> Result<Part, String>
 
 pub const UNFINISHED: &str = "unfinished tail";
 /// Read-only view: sealed parts plus the not yet sealed receive logs.
-pub struct Db { pub dir: PathBuf, pub man: Manifest, pub parts: Vec<Result<Store, String>>, tail: Vec<Vec<u8>>, tail_bad: Vec<String>, tail_bytes: u64 }
+pub struct Db { pub dir: PathBuf, pub man: Manifest, pub parts: Vec<Result<Store, String>>, tail: Vec<Vec<u8>>, tail_at: Vec<Option<u64>>, tail_bad: Vec<String>, tail_bytes: u64 }
 pub struct Found { pub lines: Vec<Vec<u8>>, pub cells: usize, pub damaged: Vec<String> }
 impl Db {
     pub fn open(dir: &Path) -> Result<Db, String> {
@@ -268,26 +262,33 @@ impl Db {
         loop {
             let man = Manifest::load(dir)?.ok_or("not a store")?;
             let parts: Vec<_> = man.parts.iter().map(|p| guard(|| Store::open(&dir.join(&p.name), &p.files))).collect();
-            let (mut tail, mut tail_bad) = (vec![], vec![]);
+            let (mut tail, mut tail_at, mut tail_bad) = (vec![], vec![], vec![]);
+            // Position in the stream; unknown behind a log that is missing or damaged.
+            let mut at = Some(man.parts.iter().map(|p| p.stream_len()).sum::<u64>());
             let v: Vec<u64> = wals(dir).into_iter().filter(|&n| n >= man.next_wal).collect();
             if v.is_empty() && man.receiving { tail_bad.push(format!("{} is missing", wal::name(man.next_wal))) }
             for (i, &n) in v.iter().enumerate() {
-                if n != man.next_wal + i as u64 { tail_bad.push(format!("{} is missing", wal::name(man.next_wal + i as u64))) }
+                if n != man.next_wal + i as u64 { at = None; tail_bad.push(format!("{} is missing", wal::name(man.next_wal + i as u64))) }
                 match std::fs::read(dir.join(wal::name(n))).map_err(|e| e.to_string()).and_then(|b| wal::scan(&b, man.seed, i + 1 == v.len()).map(|(r, len)| (r.iter().flat_map(|r| r.data).copied().collect(), b.len() - len))) {
                     Ok((t, rest)) => {
+                        let t: Vec<u8> = t;
+                        tail_at.push(at);
+                        at = at.map(|a| a + t.len() as u64);
                         tail.push(t);
                         // Normal while a server is writing; otherwise the reader should know about it.
                         if rest > 0 && File::open(dir.join("LOCK")).is_ok_and(|l| l.try_lock_shared().is_ok()) { tail_bad.push(format!("{}: {UNFINISHED} of {rest} bytes", wal::name(n))) }
                     }
-                    Err(e) => tail_bad.push(format!("{}: {e}", wal::name(n))),
+                    Err(e) => { at = None; tail_bad.push(format!("{}: {e}", wal::name(n))) }
                 }
             }
             if Manifest::load(dir)?.is_some_and(|m| m.gen != man.gen) { continue }
             let tail_bytes = tail.iter().map(|t: &Vec<u8>| t.len() as u64).sum();
-            return Ok(Db { dir: dir.into(), man, parts, tail, tail_bad, tail_bytes });
+            return Ok(Db { dir: dir.into(), man, parts, tail, tail_at, tail_bad, tail_bytes });
         }
     }
-    fn damaged(&self) -> Vec<String> { self.parts.iter().filter_map(|p| p.as_ref().err().cloned()).chain(self.tail_bad.iter().cloned()).collect() }
+    /// Received lines that are not in a part yet, with their position in the stream.
+    pub fn unsealed(&self) -> impl Iterator<Item = (Option<u64>, &[u8])> { self.tail_at.iter().copied().zip(self.tail.iter().map(|t| &t[..])) }
+    pub fn damaged(&self) -> Vec<String> { self.parts.iter().filter_map(|p| p.as_ref().err().cloned()).chain(self.tail_bad.iter().cloned()).collect() }
     fn ok(&self) -> impl Iterator<Item = &Store> { self.parts.iter().filter_map(|p| p.as_ref().ok()) }
     pub fn bytes(&self) -> u64 { self.ok().map(|p| p.bytes.get()).sum::<u64>() + self.tail_bytes }
     pub fn reads(&self) -> u64 { self.ok().map(|p| p.reads.get()).sum() }

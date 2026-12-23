@@ -1,8 +1,8 @@
 //! Self-contained cells: residual blocks followed by the cell's own rules.
 //! Only a small directory stays in memory; rules are read when a cell is actually visited.
-use crate::{codec::*, disk::{self, corrupt, guard, F}, lexer::*};
+use crate::{codec::*, disk::{self, corrupt, guard, F}, fields, lexer::*};
 use rustc_hash::FxHashMap;
-use std::{cell::{Cell as C, RefCell}, collections::BTreeMap, fs::File, io::{Read, Write}, os::unix::fs::FileExt, path::Path, rc::Rc, time::Instant};
+use std::{cell::{Cell as C, RefCell}, collections::BTreeMap, fs::File, io::{Read, Write}, os::unix::fs::FileExt, path::Path, rc::Rc, sync::{mpsc, Arc, Mutex}, time::Instant};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 const BITS_PER_KEY: u64 = 30;
@@ -45,19 +45,21 @@ enum Col {
 struct Group { skel: Vec<u8>, rows: u32, cols: Vec<Col> }
 struct Rules { rows: u32, order: Blk, raw_rows: u32, rawb: Blk, classes: Vec<Class>, groups: Vec<Group> }
 
-struct Out { f: F, pos: u64, base: u64 }
+/// The bytes of one cell.
+struct Out(Vec<u8>);
 impl Out {
     fn put(&mut self, raw: &[u8]) -> Blk { self.put_packed(&pack(raw), raw.len()) }
     fn put_packed(&mut self, z: &[u8], raw: usize) -> Blk {
-        self.f.write_all(z).unwrap();
-        self.pos += z.len() as u64;
-        Blk { off: self.pos - self.base - z.len() as u64, len: z.len() as u32, raw: raw as u32, sum: disk::sum(z) }
+        self.0.extend_from_slice(z);
+        Blk { off: (self.0.len() - z.len()) as u64, len: z.len() as u32, raw: raw as u32, sum: disk::sum(z) }
     }
     fn plain(&mut self, v: &[&[u8]]) -> PlainRef {
-        let p = encode_plain(v);
+        self.typed(encode_plain(v), v.len())
+    }
+    fn typed(&mut self, p: Plain, n: usize) -> PlainRef {
         let paged = fixed_width(p.ty, p.param).is_some() && p.packed.len() == p.raw.len();
         let blk = if paged { Blk { sum: 0, ..self.put_packed(&disk::to_pages(&p.raw), p.raw.len()) } } else { self.put_packed(&p.packed, p.raw.len()) };
-        PlainRef { ty: p.ty, param: p.param, n: v.len() as u32, blk }
+        PlainRef { ty: p.ty, param: p.param, n: n as u32, blk }
     }
 }
 
@@ -150,44 +152,77 @@ impl Rules {
 
 // ---------------------------------------------------------------- encoding
 
-struct Work<'a> { vals: Vec<&'a [u8]>, uniq: Vec<&'a [u8]>, codes: Vec<u32>, dict: bool, class: u16, ids: Vec<u32> }
+/// Distinct byte strings, numbered in the order in which they came. The hash is the one of the map layer, so
+/// values without delimiters are hashed once for both.
+#[derive(Default)]
+struct Set<'a> { vals: Vec<&'a [u8]>, hashes: Vec<u64>, /** upper half of the hash, number + 1 */ slots: Vec<u64> }
+impl<'a> Set<'a> {
+    /// The number of `v`, or the slot where it belongs.
+    fn find(&self, v: &[u8], h: u64) -> Result<u32, usize> {
+        let mask = self.slots.len() - 1;
+        let mut i = h as usize & mask;
+        loop {
+            let s = self.slots[i];
+            if s == 0 { return Err(i) }
+            if (s ^ h) >> 32 == 0 && self.vals[s as u32 as usize - 1] == v { return Ok(s as u32 - 1) }
+            i = (i + 1) & mask;
+        }
+    }
+    fn add(&mut self, v: &'a [u8], h: u64) -> u32 {
+        if self.vals.len() * 2 >= self.slots.len() {
+            let n = (self.slots.len() * 4).max(64);
+            self.slots.clear();
+            self.slots.resize(n, 0);
+            for (k, &h) in self.hashes.iter().enumerate() {
+                let mut i = h as usize & (n - 1);
+                while self.slots[i] != 0 { i = (i + 1) & (n - 1) }
+                self.slots[i] = h >> 32 << 32 | (k as u64 + 1);
+            }
+        }
+        self.find(v, h).unwrap_or_else(|i| {
+            self.vals.push(v);
+            self.hashes.push(h);
+            self.slots[i] = h >> 32 << 32 | self.vals.len() as u64;
+            self.vals.len() as u32 - 1
+        })
+    }
+}
+/// A column. `toks` is kept only if it is not stored as codes.
+struct Work<'a> { toks: Vec<(u32, u32)>, uniq: Vec<&'a [u8]>, hashes: Vec<u64>, codes: Vec<u32>, dict: bool, class: u16, ids: Vec<u32> }
+impl Work<'_> { fn vals<'r>(&self, raw: &'r [u8]) -> Vec<&'r [u8]> { self.toks.iter().map(|&(s, e)| &raw[s as usize..e as usize]).collect() } }
 
-fn analyse<'a>(raw: &'a [u8], toks: &[(u32, u32)], nc: usize, c: usize) -> Work<'a> {
-    let rows = toks.len() / nc;
-    let vals: Vec<&[u8]> = toks[c..].iter().step_by(nc).map(|&(s, e)| &raw[s as usize..e as usize]).collect();
-    let mut m: FxHashMap<&[u8], u32> = Default::default();
-    let (mut uniq, mut codes): (Vec<&[u8]>, _) = (vec![], Vec::with_capacity(rows));
+fn analyse(raw: &[u8], toks: Vec<(u32, u32)>, seed: u64) -> Work<'_> {
+    let rows = toks.len();
+    let (mut set, mut codes) = (Set::default(), Vec::with_capacity(rows));
     let mut last: (&[u8], u32) = (&[], u32::MAX);
     let mut dict = true;
-    for (i, &v) in vals.iter().enumerate() {
-        if last.1 == u32::MAX || v != last.0 {
-            last = (v, *m.entry(v).or_insert_with(|| { uniq.push(v); uniq.len() as u32 - 1 }));
-        }
+    for (i, &(s, e)) in toks.iter().enumerate() {
+        let v = &raw[s as usize..e as usize];
+        if last.1 == u32::MAX || v != last.0 { last = (v, set.add(v, xxh3_64_with_seed(v, seed))) }
         codes.push(last.1);
         // Nearly unique so far: a dictionary will not pay off, stop hashing.
-        if i == 2047 && uniq.len() > 1900 { dict = false; break }
+        if i == 2047 && set.vals.len() > 1900 { dict = false; break }
     }
-    dict &= uniq.len() * 4 <= rows * 3 || uniq.len() == 1;
-    Work { vals, uniq, codes, dict, class: 0, ids: vec![] }
+    dict &= set.vals.len() * 4 <= rows * 3 || set.vals.len() == 1;
+    if dict { Work { toks: vec![], uniq: set.vals, hashes: set.hashes, codes, dict, class: 0, ids: vec![] } } else { Work { toks, uniq: vec![], hashes: vec![], codes: vec![], dict, class: 0, ids: vec![] } }
 }
 
 /// Put columns that hold the same kind of values into one shared dictionary.
-fn classify<'a>(gs: &mut [Vec<Work<'a>>]) -> Vec<Vec<&'a [u8]>> {
-    let mut cl: Vec<(FxHashMap<&'a [u8], u32>, Vec<&'a [u8]>)> = vec![];
+fn classify<'a>(gs: &mut [Vec<Work<'a>>]) -> Vec<Set<'a>> {
+    let mut cl: Vec<Set<'a>> = vec![];
     for w in gs.iter_mut().flatten().filter(|w| w.dict && w.uniq.len() > 1) {
         let n = w.uniq.len();
-        let sample: Vec<&[u8]> = (0..n.min(8)).map(|i| w.uniq[i * n / n.min(8)]).collect();
-        let found = cl.iter().position(|(m, _)| sample.iter().filter(|s| m.contains_key(*s)).count() * 2 >= sample.len());
+        let m = n.min(8);
+        let found = cl.iter().position(|c| (0..m).filter(|i| c.find(w.uniq[i * n / m], w.hashes[i * n / m]).is_ok()).count() * 2 >= m);
         let k = match found {
             Some(k) => k,
-            None if cl.len() < MAX_CLASSES => { cl.push(Default::default()); cl.len() - 1 }
+            None if cl.len() < MAX_CLASSES => { cl.push(Set::default()); cl.len() - 1 }
             None => cl.len() - 1,
         };
-        let (m, v) = &mut cl[k];
         w.class = k as u16;
-        w.ids = w.uniq.iter().map(|u| *m.entry(u).or_insert_with(|| { v.push(u); v.len() as u32 - 1 })).collect();
+        w.ids = w.uniq.iter().zip(&w.hashes).map(|(u, &h)| cl[k].add(u, h)).collect();
     }
-    cl.into_iter().map(|c| c.1).collect()
+    cl
 }
 
 fn dep_cost(a: &[u32], na: usize, b: &[u32], limit: usize) -> Option<(Vec<u32>, usize)> {
@@ -202,7 +237,8 @@ fn dep_cost(a: &[u32], na: usize, b: &[u32], limit: usize) -> Option<(Vec<u32>, 
     }
     Some((map, miss))
 }
-fn index_values(ty: Ty, v: &[&[u8]], keys: &mut Keys) {
+/// `hashes`: of the whole values, if they are known already.
+fn index_values(ty: Ty, v: &[&[u8]], hashes: &[u64], keys: &mut Keys) {
     // Timestamps and integers are range-like values, not identifiers: they stay out of the map.
     let s = keys.seed;
     match ty {
@@ -210,12 +246,15 @@ fn index_values(ty: Ty, v: &[&[u8]], keys: &mut Keys) {
         Ty::Text => {
             // Hosts and path words repeat a lot: a small cache keeps most duplicates out of the key list.
             let mut recent = [0u64; 256];
-            for x in v.iter().flat_map(|x| pieces(x)).filter(|x| indexed(x)) {
-                let h = xxh3_64_with_seed(x, s);
-                let r = &mut recent[h as usize & 255];
-                if *r != h { *r = h; keys.k.push(h) }
+            for (i, x) in v.iter().enumerate() {
+                for p in pieces(x).filter(|p| indexed(p)) {
+                    let h = if p.len() == x.len() && !hashes.is_empty() { hashes[i] } else { xxh3_64_with_seed(p, s) };
+                    let r = &mut recent[h as usize & 255];
+                    if *r != h { *r = h; keys.k.push(h) }
+                }
             }
         }
+        _ if !hashes.is_empty() => keys.k.extend_from_slice(hashes),
         _ => keys.k.extend(v.iter().map(|x| xxh3_64_with_seed(x, s))),
     }
 }
@@ -223,46 +262,51 @@ fn index_values(ty: Ty, v: &[&[u8]], keys: &mut Keys) {
 struct Keys { k: Vec<u64>, seed: u64 }
 fn indexed(t: &[u8]) -> bool { !t.first().is_some_and(|c| c.is_ascii_digit()) || (parse_int(t).is_none() && parse_dec(t).is_none() && parse_time(t).is_none()) }
 
-fn encode_group(ws: Vec<Work>, skel: Vec<u8>, rows: usize, out: &mut Out, keys: &mut Keys, stats: &mut [u32; 5]) -> Group {
+/// Also returns the column of the group's timestamps, if it has one, and these as milliseconds.
+fn encode_group(raw: &[u8], ws: Vec<Work>, skel: Vec<u8>, rows: usize, out: &mut Out, keys: &mut Keys, stats: &mut [u32; 5]) -> (Group, Option<(u16, Vec<i64>)>) {
     let nc = ws.len();
-    let time: Option<(u16, Vec<i64>)> = ws.iter().enumerate().find(|(_, w)| !w.dict && parse_time(w.vals[0]).is_some())
-        .and_then(|(i, w)| w.vals.iter().map(|v| parse_time(v)).collect::<Option<Vec<_>>>().map(|t| (i as u16, t)));
+    let at = |t: &(u32, u32)| &raw[t.0 as usize..t.1 as usize];
+    let time: Option<(u16, Vec<i64>)> = ws.iter().enumerate().find(|(_, w)| !w.dict && parse_time(at(&w.toks[0])).is_some())
+        .and_then(|(i, w)| w.toks.iter().map(|t| parse_time(at(t))).collect::<Option<Vec<_>>>().map(|t| (i as u16, t)));
     // Low-cardinality columns first, each depending only on later ones: this keeps dependencies acyclic.
     let mut ord: Vec<usize> = (0..nc).collect();
     ord.sort_by_key(|&c| if ws[c].dict { ws[c].uniq.len() } else { usize::MAX });
     let mut cols: Vec<Option<Col>> = (0..nc).map(|_| None).collect();
-    let as64 = |v: &[u32]| v.iter().map(|&x| x as u64).collect::<Vec<_>>();
     for (oi, &c) in ord.iter().enumerate() {
         let w = &ws[c];
         let u = w.uniq.len();
         cols[c] = Some(if w.dict && u == 1 {
             stats[0] += 1;
-            index_values(Ty::Text, &w.uniq, keys);
+            index_values(Ty::Text, &w.uniq, &w.hashes, keys);
             Col::Const(w.uniq[0].to_vec())
+        } else if let Some((_, t)) = time.as_ref().filter(|t| t.0 as usize == c) {
+            stats[2] += 1;
+            Col::Plain(out.typed(plain(Ty::Time, 0, delta(t.iter().copied())), rows))
         } else if !w.dict {
-            let rel = time.as_ref().filter(|(i, _)| *i as usize != c).and_then(|(i, t)| {
-                w.vals.iter().zip(t).map(|(v, t)| parse_int(v).map(|x| x as i64 - t).filter(|d| d.abs() < 86_400_000)).collect::<Option<Vec<_>>>().map(|d| (*i, d))
+            let vals = w.vals(raw);
+            let rel = time.as_ref().and_then(|(i, t)| {
+                vals.iter().zip(t).map(|(v, t)| parse_int(v).map(|x| x as i64 - t).filter(|d| d.abs() < 86_400_000)).collect::<Option<Vec<_>>>().map(|d| (*i, d))
             });
             if let Some((src, d)) = rel {
                 stats[1] += 1;
                 Col::TimeRel { src, blk: out.put(&delta(d.into_iter())) }
             } else {
                 stats[2] += 1;
-                let r = out.plain(&w.vals);
-                index_values(r.ty, &w.vals, keys);
+                let r = out.plain(&vals);
+                index_values(r.ty, &vals, &[], keys);
                 Col::Plain(r)
             }
         } else {
             let ids = if w.ids.iter().enumerate().all(|(i, &x)| i as u32 == x) { Ids::Same }
                 else if u <= INLINE_COUNTS { Ids::Inline(w.ids.clone()) }
-                else { Ids::Block(out.put(&planes(&as64(&w.ids)).1)) };
+                else { Ids::Block(out.put(&planes32(&w.ids))) };
             let counts = (u <= INLINE_COUNTS).then(|| {
                 let mut n = vec![0u32; u];
                 w.codes.iter().for_each(|&x| n[x as usize] += 1);
                 n
             });
             let d = Dict { class: w.class, n: u as u32, ids, counts };
-            let codes = planes(&as64(&w.codes)).1;
+            let codes = planes32(&w.codes);
             let zc = pack(&codes);
             let best = ord[oi + 1..].iter().filter(|&&a| ws[a].dict)
                 .filter_map(|&a| dep_cost(&ws[a].codes, ws[a].uniq.len(), &w.codes, rows / 10).map(|(m, e)| (e * 3 + ws[a].uniq.len(), a, m)))
@@ -270,7 +314,7 @@ fn encode_group(ws: Vec<Work>, skel: Vec<u8>, rows: usize, out: &mut Out, keys: 
             let mut how = None;
             if let Some((_, a, map)) = best {
                 let exc: Vec<(u32, u32)> = ws[a].codes.iter().zip(&w.codes).enumerate().filter(|(_, (&x, &y))| map[x as usize] != y).map(|(r, (_, &y))| (r as u32, y)).collect();
-                let m = planes(&as64(&map)).1;
+                let m = planes32(&map);
                 let mut e = delta(exc.iter().map(|x| x.0 as i64));
                 exc.iter().for_each(|x| put_var(&mut e, x.1 as u64));
                 let (zm, ze) = (pack(&m), pack(&e));
@@ -283,7 +327,7 @@ fn encode_group(ws: Vec<Work>, skel: Vec<u8>, rows: usize, out: &mut Out, keys: 
             Col::Dict(d, how.unwrap_or_else(|| { stats[4] += 1; How::Codes(out.put_packed(&zc, codes.len())) }))
         });
     }
-    Group { skel, rows: rows as u32, cols: cols.into_iter().map(|c| c.unwrap()).collect() }
+    (Group { skel, rows: rows as u32, cols: cols.into_iter().map(|c| c.unwrap()).collect() }, time)
 }
 
 /// Token index of the scalar value that directly follows JSON key `name`.
@@ -308,8 +352,8 @@ fn probe(a: u64, m: u64) -> impl Iterator<Item = u64> {
 }
 fn for_tokens(l: &[u8], mut f: impl FnMut(&[u8])) {
     let (mut s, mut t) = (vec![], vec![]);
-    // A control character that rules out a skeleton must not hide the line from a search.
-    if lex(l, &mut s, &mut t) == Lexed::Raw { f(l) } else { t.iter().for_each(|&(a, b)| f(&l[a as usize..b as usize])) }
+    lex_any(l, &mut s, &mut t);
+    t.iter().for_each(|&(a, b)| f(&l[a as usize..b as usize]))
 }
 
 /// Value counts per JSON key over a run of cells. None: too many values, or a cell could not answer from its rules.
@@ -327,166 +371,252 @@ fn add(s: &mut Summary, k: &[u8], v: Option<(&[u8], u64)>) {
 struct Files { map: F, sum: F }
 /// `raw`: bytes of log in the cell, final newline included. 0 in parts written before this was recorded.
 #[derive(Clone, Copy)]
-struct CellPos { base: u64, rules: Blk, raw: u64 }
+struct CellPos { base: u64, rules: Blk, raw: u64, times: Option<Times> }
+
+/// Event times in a cell, found by the built-in rule (`fields::time_hole`). `min > max`: no line has one.
+#[derive(Clone, Copy, Debug)]
+pub struct Times { pub min: i64, pub max: i64, pub untimed: u64 }
+impl Times {
+    fn none() -> Times { Times { min: i64::MAX, max: i64::MIN, untimed: 0 } }
+    fn add(&mut self, t: i64) { self.min = self.min.min(t); self.max = self.max.max(t) }
+}
 
 /// What a finished part contributes to the manifest.
 pub struct Built { pub raw: u64, pub rows: u64, pub open_end: bool, pub files: Vec<(String, u64, [u8; 32])> }
 
-/// Build one immutable part from a stream of lines. Everything is synced on return, but the part
-/// does not exist for readers until the manifest names it.
-pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, verbose: bool) -> Built {
-    disk::mkdir(dir);
-    let mk = |n: &str| F::create(&dir.join(n), true);
-    let mut out = Out { f: mk("cells.bin"), pos: 0, base: 0 };
-    let mut fs = Files { map: mk("map.bin"), sum: mk("summary.bin") };
-    let t0 = Instant::now();
-    let (mut t_read, mut t_lex, mut t_enc, mut t_map) = (0.0, 0.0, 0.0, 0.0);
-    let (mut cells, mut segs): (Vec<CellPos>, Vec<Seg>) = (vec![], vec![]);
-    let (mut pend, mut npend, mut summary): (Vec<Vec<u64>>, usize, Summary) = Default::default();
-    let (mut row, mut nraw, mut total, mut ngroups, mut nrules) = (0u32, 0u64, 0u64, 0, 0u64);
-    let mut stats = [0u32; 5];
-    let (mut buf, mut used, mut eof, mut open_end) = (vec![0u8; cell_bytes + 65536], 0usize, false, false);
-    let (mut skel, mut tk) = (vec![], vec![]);
+/// One encoded cell, with everything that the other files of the part need to know about it.
+struct Encoded { bytes: Vec<u8>, rules: Blk, raw: u64, rows: u64, raw_rows: u64, groups: usize, times: Times, keys: Vec<u64>, summary: Summary, stats: [u32; 5], lex: f64, secs: f64 }
+/// Encode whole lines. Depends on nothing but its input, so cells can be encoded in parallel.
+fn encode_cell(raw: &[u8], seed: u64) -> Encoded {
     struct G { toks: Vec<(u32, u32)>, nc: usize, rows: usize, shape: Option<Shape> }
-    let mut summed = 0;
-    loop {
-        // Read one cell's worth of whole lines; a longer line grows the buffer.
+    let t = Instant::now();
+    let (mut skel, mut tk) = (vec![], vec![]);
+    let mut map: FxHashMap<Vec<u8>, usize> = Default::default();
+    let mut gs: Vec<G> = vec![];
+    let (mut gid, mut lines) = (vec![], vec![]);
+    let (mut p, mut last, mut streak) = (0u32, usize::MAX, 0);
+    for line in raw.split_inclusive(|&c| c == b'\n') {
+        let l = &line[..line.len() - 1];
+        tk.clear();
+        let mut g = usize::MAX;
+        // Only predict when the previous lines suggest that it will succeed.
+        if streak >= 2 {
+            if let Some(sh) = &gs[last].shape {
+                if lex_as(l, sh, &mut tk) { g = last } else { tk.clear() }
+            }
+        }
+        if g == usize::MAX {
+            skel.clear();
+            let k = lex(l, &mut skel, &mut tk);
+            if k != Lexed::Raw {
+                g = match map.get(&skel) {
+                    Some(&g) => g,
+                    None if gs.len() < MAX_SKELETONS => {
+                        let shape = (k == Lexed::Clean).then(|| Shape::new(&skel));
+                        gs.push(G { toks: vec![], nc: tk.len(), rows: 0, shape });
+                        map.insert(skel.clone(), gs.len() - 1);
+                        gs.len() - 1
+                    }
+                    None => usize::MAX,
+                };
+            }
+        }
+        if g != usize::MAX {
+            let gr = &mut gs[g];
+            gr.rows += 1;
+            gr.toks.extend(tk.iter().map(|&(s, e)| (s + p, e + p)));
+        }
+        streak = if g != usize::MAX && g == last { streak + 1 } else { 0 };
+        last = g;
+        gid.push(g as u32);
+        lines.push((p, p + l.len() as u32));
+        p += line.len() as u32;
+    }
+    let t_lex = t.elapsed().as_secs_f64();
+
+    let t = Instant::now();
+    let mut out = Out(Vec::with_capacity(raw.len() / 8));
+    let (mut keys, mut times, mut summary, mut stats) = (Keys { k: vec![], seed }, Times::none(), Summary::new(), [0u32; 5]);
+    let mut names: Vec<Vec<u8>> = vec![vec![]; gs.len()];
+    for (k, v) in map { names[v] = k }
+    // Rare shapes are not worth a rule: store them raw.
+    let (mut remap, mut kept, mut works) = (vec![0u32; gs.len()], vec![], vec![]);
+    for (i, g) in gs.iter_mut().enumerate() {
+        if g.rows < MIN_ROWS || g.nc == 0 { continue }
+        kept.push(i);
+        remap[i] = kept.len() as u32;
+        // Column by column from here on; the row-wise list is not needed any more.
+        let toks = std::mem::take(&mut g.toks);
+        works.push((0..g.nc).map(|c| analyse(raw, toks[c..].iter().step_by(g.nc).copied().collect(), seed)).collect::<Vec<Work>>());
+    }
+    let classes: Vec<Class> = classify(&mut works).into_iter().map(|c| {
+        let v = c.vals;
+        if v.len() <= INLINE_CLASS {
+            index_values(Ty::Text, &v, &c.hashes, &mut keys);
+            Class { vals: PlainRef { ty: Ty::Text, param: 0, n: v.len() as u32, blk: Blk::default() }, inline: Some(v.iter().map(|x| x.to_vec()).collect()) }
+        } else {
+            let r = out.plain(&v);
+            index_values(r.ty, &v, &c.hashes, &mut keys);
+            Class { vals: r, inline: None }
+        }
+    }).collect();
+    let mut groups: Vec<Group> = vec![];
+    for (w, &i) in works.into_iter().zip(&kept) {
+        let hole = fields::time_hole(&names[i]);
+        // Columns that became codes are looked at through their dictionary.
+        let known: Option<Vec<Option<i64>>> = hole.as_ref().filter(|h| w[h.hole].dict).map(|h| { let u: Vec<Option<i64>> = w[h.hole].uniq.iter().map(|v| h.parse(v)).collect(); w[h.hole].codes.iter().map(|&c| u[c as usize]).collect() });
+        let toks = hole.as_ref().filter(|_| known.is_none()).map(|h| w[h.hole].toks.clone());
+        let (g, t) = encode_group(raw, w, std::mem::take(&mut names[i]), gs[i].rows, &mut out, &mut keys, &mut stats);
+        match (hole, known, t) {
+            (None, ..) => times.untimed += g.rows as u64,
+            (Some(h), None, Some((c, t))) if c as usize == h.hole => t.into_iter().for_each(|t| times.add(t)),
+            (Some(h), None, _) => toks.unwrap().iter().for_each(|&(s, e)| match h.parse(&raw[s as usize..e as usize]) { Some(t) => times.add(t), None => times.untimed += 1 }),
+            (_, Some(k), _) => k.into_iter().for_each(|t| match t { Some(t) => times.add(t), None => times.untimed += 1 }),
+        }
+        groups.push(g);
+    }
+    for g in &groups {
+        for (k, c) in key_cols(&g.skel) {
+            match &g.cols[c] {
+                Col::Const(v) => add(&mut summary, k, Some((v, g.rows as u64))),
+                Col::Dict(Dict { class, ids, counts: Some(n), .. }, _) if classes[*class as usize].inline.is_some() => {
+                    let v = classes[*class as usize].inline.as_ref().unwrap();
+                    for (i, &n) in n.iter().enumerate() { add(&mut summary, k, Some((&v[match ids { Ids::Inline(d) => d[i] as usize, _ => i }], n as u64))) }
+                }
+                _ => add(&mut summary, k, None),
+            }
+        }
+    }
+    let (mut rb, mut rn) = (vec![], 0u32);
+    for (g, &(s, e)) in gid.iter_mut().zip(&lines) {
+        *g = if *g == u32::MAX { 0 } else { remap[*g as usize] };
+        if *g == 0 {
+            let l = &raw[s as usize..e as usize];
+            rb.extend_from_slice(l); rb.push(b'\n'); rn += 1;
+            skel.clear(); tk.clear();
+            lex_any(l, &mut skel, &mut tk);
+            let at = |i: usize| &l[tk[i].0 as usize..tk[i].1 as usize];
+            index_values(Ty::Text, &(0..tk.len()).map(at).collect::<Vec<_>>(), &[], &mut keys);
+            for (k, c) in key_cols(&skel) { add(&mut summary, k, Some((at(c), 1))) }
+            match fields::time_hole(&skel).and_then(|h| h.parse(at(h.hole))) { Some(t) => times.add(t), None => times.untimed += 1 }
+        }
+    }
+    let ngroups = groups.len();
+    let order = if ngroups == 1 && rn == 0 { Blk::default() } else { out.put(&planes32(&gid)) };
+    let rules = Rules { rows: lines.len() as u32, order, raw_rows: rn, rawb: out.put(&rb), classes, groups }.write();
+    let rules = out.put(&rules);
+    let mut keys = keys.k;
+    keys.sort_unstable(); keys.dedup(); keys.shrink_to_fit();
+    Encoded { bytes: out.0, rules, raw: raw.len() as u64, rows: lines.len() as u64, raw_rows: rn as u64, groups: ngroups, times, keys, summary, stats, lex: t_lex, secs: t.elapsed().as_secs_f64() }
+}
+
+/// Cuts a stream into cells of whole lines.
+struct Cutter<R> { input: R, cell: usize, rest: Vec<u8>, eof: bool, open_end: bool, secs: f64 }
+impl<R: Read> Cutter<R> {
+    /// Fill `buf` with the next cell and return its length. A line that is longer than a cell grows the buffer.
+    fn next(&mut self, buf: &mut Vec<u8>) -> Option<usize> {
         let t = Instant::now();
+        let mut used = self.rest.len();
+        buf.resize(buf.len().max(self.cell + 65536).max(used), 0);
+        buf[..used].copy_from_slice(&self.rest);
         let mut end = 0;
-        while !eof && end == 0 {
+        while !self.eof && end == 0 {
             while used < buf.len() {
-                let n = input.read(&mut buf[used..]).unwrap();
-                if n == 0 { eof = true; break }
+                let n = self.input.read(&mut buf[used..]).unwrap();
+                if n == 0 { self.eof = true; break }
                 used += n;
             }
-            end = buf[..used].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
-            if end == 0 && !eof { buf.resize(buf.len() * 2, 0) }
+            end = memchr::memrchr(b'\n', &buf[..used]).map_or(0, |p| p + 1);
+            if end == 0 && !self.eof { buf.resize(buf.len() * 2, 0) }
         }
-        if eof {
-            if used == 0 { break }
+        if self.eof {
+            if used == 0 { return None }
             if buf[used - 1] != b'\n' {
-                open_end = true;
+                self.open_end = true;
                 if used == buf.len() { buf.push(0) }
                 buf[used] = b'\n';
                 used += 1;
             }
             end = used;
         }
-        t_read += t.elapsed().as_secs_f64();
-        let raw = &buf[..end];
-        total += end as u64 - (eof && open_end) as u64;
-        let t = Instant::now();
-        let mut map: FxHashMap<Vec<u8>, usize> = Default::default();
-        let mut gs: Vec<G> = vec![];
-        let (mut gid, mut lines) = (vec![], vec![]);
-        let (mut p, mut last, mut streak) = (0u32, usize::MAX, 0);
-        for line in raw.split_inclusive(|&c| c == b'\n') {
-            let l = &line[..line.len() - 1];
-            tk.clear();
-            let mut g = usize::MAX;
-            // Only predict when the previous lines suggest that it will succeed.
-            if streak >= 2 {
-                if let Some(sh) = &gs[last].shape {
-                    if lex_as(l, sh, &mut tk) { g = last } else { tk.clear() }
-                }
-            }
-            if g == usize::MAX {
-                skel.clear();
-                let k = lex(l, &mut skel, &mut tk);
-                if k != Lexed::Raw {
-                    g = match map.get(&skel) {
-                        Some(&g) => g,
-                        None if gs.len() < MAX_SKELETONS => {
-                            let shape = (k == Lexed::Clean).then(|| Shape::new(&skel));
-                            gs.push(G { toks: vec![], nc: tk.len(), rows: 0, shape });
-                            map.insert(skel.clone(), gs.len() - 1);
-                            gs.len() - 1
-                        }
-                        None => usize::MAX,
-                    };
-                }
-            }
-            if g != usize::MAX {
-                let gr = &mut gs[g];
-                gr.rows += 1;
-                gr.toks.extend(tk.iter().map(|&(s, e)| (s + p, e + p)));
-            }
-            streak = if g != usize::MAX && g == last { streak + 1 } else { 0 };
-            last = g;
-            gid.push(g as u32 as u64);
-            lines.push((p, p + l.len() as u32));
-            p += line.len() as u32;
-            row = row.wrapping_add(1);
-        }
-        t_lex += t.elapsed().as_secs_f64();
+        self.rest.clear();
+        self.rest.extend_from_slice(&buf[end..used]);
+        self.secs += t.elapsed().as_secs_f64();
+        Some(end)
+    }
+}
 
+/// Build one immutable part from a stream of lines. Everything is synced on return, but the part
+/// does not exist for readers until the manifest names it. The result does not depend on `threads`.
+pub fn build(input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, threads: usize, verbose: bool) -> Built {
+    disk::mkdir(dir);
+    let mk = |n: &str| F::create(&dir.join(n), true);
+    let mut out = mk("cells.bin");
+    let mut fs = Files { map: mk("map.bin"), sum: mk("summary.bin") };
+    let t0 = Instant::now();
+    let (mut t_lex, mut t_enc, mut t_map) = (0.0, 0.0, 0.0);
+    let (mut cells, mut segs): (Vec<CellPos>, Vec<Seg>) = (vec![], vec![]);
+    let (mut pend, mut npend, mut summary): (Vec<Vec<u64>>, usize, Summary) = Default::default();
+    let (mut row, mut nraw, mut total, mut ngroups, mut nrules) = (0, 0, 0, 0, 0);
+    let mut stats = [0u32; 5];
+    let mut summed = 0;
+    let mut cut = Cutter { input, cell: cell_bytes, rest: vec![], eof: false, open_end: false, secs: 0.0 };
+    // Cells arrive here in order.
+    let mut place = |e: Encoded| {
+        let base = out.pos;
+        out.write_all(&e.bytes).unwrap();
+        cells.push(CellPos { base, rules: e.rules, raw: e.raw, times: Some(e.times) });
+        (total, row, nraw, ngroups, nrules) = (total + e.raw, row + e.rows, nraw + e.raw_rows, ngroups + e.groups, nrules + e.rules.len as u64);
+        stats.iter_mut().zip(e.stats).for_each(|(a, b)| *a += b);
+        t_lex += e.lex;
+        t_enc += e.secs;
         let t = Instant::now();
-        out.base = out.pos;
-        let mut keys = Keys { k: vec![], seed };
-        let mut names: Vec<Vec<u8>> = vec![vec![]; gs.len()];
-        for (k, v) in map { names[v] = k }
-        // Rare shapes are not worth a rule: store them raw.
-        let (mut remap, mut kept) = (vec![0u64; gs.len()], vec![]);
-        for (i, g) in gs.iter().enumerate() {
-            if g.rows >= MIN_ROWS && g.nc > 0 { kept.push(i); remap[i] = kept.len() as u64 }
-        }
-        let mut works: Vec<Vec<Work>> = kept.iter().map(|&i| (0..gs[i].nc).map(|c| analyse(raw, &gs[i].toks, gs[i].nc, c)).collect()).collect();
-        let classes: Vec<Class> = classify(&mut works).into_iter().map(|v| {
-            if v.len() <= INLINE_CLASS {
-                index_values(Ty::Text, &v, &mut keys);
-                Class { vals: PlainRef { ty: Ty::Text, param: 0, n: v.len() as u32, blk: Blk::default() }, inline: Some(v.iter().map(|x| x.to_vec()).collect()) }
-            } else {
-                let r = out.plain(&v);
-                index_values(r.ty, &v, &mut keys);
-                Class { vals: r, inline: None }
-            }
-        }).collect();
-        let groups: Vec<Group> = works.into_iter().zip(&kept).map(|(w, &i)| encode_group(w, std::mem::take(&mut names[i]), gs[i].rows, &mut out, &mut keys, &mut stats)).collect();
-        for g in &groups {
-            for (k, c) in key_cols(&g.skel) {
-                match &g.cols[c] {
-                    Col::Const(v) => add(&mut summary, k, Some((v, g.rows as u64))),
-                    Col::Dict(Dict { class, ids, counts: Some(n), .. }, _) if classes[*class as usize].inline.is_some() => {
-                        let v = classes[*class as usize].inline.as_ref().unwrap();
-                        for (i, &n) in n.iter().enumerate() { add(&mut summary, k, Some((&v[match ids { Ids::Inline(d) => d[i] as usize, _ => i }], n as u64))) }
-                    }
-                    _ => add(&mut summary, k, None),
-                }
-            }
-        }
-        let (mut rb, mut rn) = (vec![], 0);
-        for (g, &(s, e)) in gid.iter_mut().zip(&lines) {
-            *g = if *g as u32 == u32::MAX { 0 } else { remap[*g as usize] };
-            if *g == 0 {
-                let l = &raw[s as usize..e as usize];
-                rb.extend_from_slice(l); rb.push(b'\n'); rn += 1;
-                skel.clear(); tk.clear();
-                if lex(l, &mut skel, &mut tk) == Lexed::Raw { index_values(Ty::Text, &[l], &mut keys) } else {
-                    let at = |i: usize| &l[tk[i].0 as usize..tk[i].1 as usize];
-                    index_values(Ty::Text, &(0..tk.len()).map(at).collect::<Vec<_>>(), &mut keys);
-                    for (k, c) in key_cols(&skel) { add(&mut summary, k, Some((at(c), 1))) }
-                }
-            }
-        }
-        nraw += rn as u64;
-        ngroups += groups.len();
-        let order = if groups.len() == 1 && rn == 0 { Blk::default() } else { out.put(&planes(&gid).1) };
-        let rules = Rules { rows: lines.len() as u32, order, raw_rows: rn, rawb: out.put(&rb), classes, groups }.write();
-        let b = out.put(&rules);
-        nrules += b.len as u64;
-        cells.push(CellPos { base: out.base, rules: b, raw: end as u64 });
-        let mut keys = keys.k;
-        keys.sort_unstable(); keys.dedup(); keys.shrink_to_fit();
-        npend += keys.len();
-        pend.push(keys);
-        t_enc += t.elapsed().as_secs_f64();
-        buf.copy_within(end..used, 0);
-        used -= end;
-        let t = Instant::now();
+        npend += e.keys.len();
+        pend.push(e.keys);
+        for (k, m) in e.summary { match m { None => add(&mut summary, &k, None), Some(m) => for (v, n) in m { add(&mut summary, &k, Some((&v, n))) } } }
         if npend >= MAP_KEYS && pend.len() % 8 == 0 { flush_map(&mut pend, &mut npend, cells.len(), &mut segs, &mut fs) }
         if cells.len() % SUMMARY_CELLS == 0 { flush_summary(&mut summary, cells.len(), &mut fs.sum); summed = cells.len() }
         t_map += t.elapsed().as_secs_f64();
+    };
+    let mut first = vec![];
+    if let Some(n) = cut.next(&mut first) {
+        if threads <= 1 || cut.eof {
+            // A single cell needs no thread.
+            let mut n = Some(n);
+            while let Some(k) = n { place(encode_cell(&first[..k], seed)); n = if cut.eof && cut.rest.is_empty() { None } else { cut.next(&mut first) } }
+        } else {
+            std::thread::scope(|s| {
+                type Job = (usize, Vec<u8>, usize);
+                let (tx, rx) = mpsc::channel::<Job>();
+                let (rx, (dtx, drx)) = (Arc::new(Mutex::new(rx)), mpsc::channel::<(usize, Vec<u8>, std::thread::Result<Encoded>)>());
+                for _ in 0..threads {
+                    let (rx, dtx) = (rx.clone(), dtx.clone());
+                    s.spawn(move || loop {
+                        let Ok((i, buf, n)) = ({ let r = rx.lock().unwrap(); r.recv() }) else { return };
+                        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_cell(&buf[..n], seed)));
+                        if dtx.send((i, buf, e)).is_err() { return }
+                    });
+                }
+                tx.send((0, first, n)).unwrap();
+                // At most `threads` cells are in memory, waiting or being worked on.
+                let (mut sent, mut placed, mut more, mut spare, mut done) = (1, 0, true, vec![], BTreeMap::new());
+                loop {
+                    while more && sent - placed < threads {
+                        let mut b = spare.pop().unwrap_or_default();
+                        match if cut.eof && cut.rest.is_empty() { None } else { cut.next(&mut b) } { Some(n) => { tx.send((sent, b, n)).unwrap(); sent += 1 } None => more = false }
+                    }
+                    if placed == sent { break }
+                    let (i, b, e) = drx.recv().unwrap();
+                    spare.push(b);
+                    done.insert(i, e.unwrap_or_else(|p| { std::panic::resume_unwind(p) }));
+                    while let Some(e) = done.remove(&placed) { place(e); placed += 1 }
+                }
+                drop(tx);
+            });
+        }
     }
+    let open_end = cut.open_end;
+    total -= open_end as u64;
     // The input can end exactly at a cell boundary, so the final flush must not depend on a last cell.
     let t = Instant::now();
     flush_map(&mut pend, &mut npend, cells.len(), &mut segs, &mut fs);
@@ -495,7 +625,7 @@ pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, ver
     let mut df = mk("dir.bin");
     df.write_all(&write_dir(open_end, seed, &cells, &segs)).unwrap();
     let t = Instant::now();
-    let files: Vec<_> = [("cells.bin", out.f), ("map.bin", fs.map), ("summary.bin", fs.sum), ("dir.bin", df)]
+    let files: Vec<_> = [("cells.bin", out), ("map.bin", fs.map), ("summary.bin", fs.sum), ("dir.bin", df)]
         .into_iter().map(|(n, f)| { let (z, h) = f.finish(); (n.to_string(), z, h) }).collect();
     disk::sync_dir(dir);
     let t_sync = t.elapsed().as_secs_f64();
@@ -506,9 +636,9 @@ pub fn build(mut input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, ver
         files.iter().for_each(|(n, z, _)| print!(" {n}={z}"));
         println!(" (rules inside cells={nrules}) total={}", files.iter().map(|f| f.1).sum::<u64>());
         println!("columns: const={} time_rel={} plain={} dependent={} dict={}", stats[0], stats[1], stats[2], stats[3], stats[4]);
-        println!("time: read={t_read:.2}s lex={t_lex:.2}s encode={t_enc:.2}s map={t_map:.2}s sync={t_sync:.2}s total={secs:.2}s => {:.0} MB/s on one core", total as f64 / 1e6 / secs);
+        println!("time: read={:.2}s lex={t_lex:.2}s encode={t_enc:.2}s map={t_map:.2}s sync={t_sync:.2}s total={secs:.2}s => {:.0} MB/s, threads={threads}", cut.secs, total as f64 / 1e6 / secs);
     }
-    Built { raw: total, rows: row as u64, open_end, files }
+    Built { raw: total, rows: row, open_end, files }
 }
 
 fn write_dir(open_end: bool, seed: u64, cells: &[CellPos], segs: &[Seg]) -> Vec<u8> {
@@ -526,7 +656,18 @@ fn write_dir(open_end: bool, seed: u64, cells: &[CellPos], segs: &[Seg]) -> Vec<
         s.runs.iter().for_each(|r| { put_var(&mut d, r.0); put_var(&mut d, r.1) });
     }
     // Optional last section, so parts with and without it can be read by the same code.
-    if cells.iter().all(|c| c.raw > 0) { cells.iter().for_each(|c| put_var(&mut d, c.raw)) }
+    if cells.iter().all(|c| c.raw > 0) {
+        cells.iter().for_each(|c| put_var(&mut d, c.raw));
+        // Readers that know only the sizes ignore what follows.
+        put_var(&mut d, fields::TIME_RULE);
+        for c in cells {
+            match c.times {
+                None => d.push(0),
+                Some(t) if t.min > t.max => { d.push(1); put_var(&mut d, t.untimed) }
+                Some(t) => { d.push(2); put_var(&mut d, t.untimed); put_var(&mut d, zig(t.min)); put_var(&mut d, (t.max - t.min) as u64) }
+            }
+        }
+    }
     d
 }
 
@@ -575,9 +716,16 @@ fn flush_summary(s: &mut Summary, upto: usize, f: &mut F) {
 
 // ---------------------------------------------------------------- reading
 
-type Codes = FxHashMap<usize, Rc<Vec<u64>>>;
-pub struct Store { pub name: String, f: File, map: File, small: Vec<(&'static str, File)>, cells: Vec<CellPos>, segs: Vec<Seg>, open_end: bool, seed: u64, pub bytes: C<u64>, pub reads: C<u64>, files: Vec<(String, u64, [u8; 32])>, base: C<u64>, cache: RefCell<FxHashMap<u64, Rc<Vec<u8>>>> }
+type Codes = FxHashMap<usize, Rc<Vec<u32>>>;
+/// The directory of an open part. Shared between threads.
+pub struct Core { pub name: String, f: File, map: File, small: Vec<(&'static str, File)>, cells: Vec<CellPos>, segs: Vec<Seg>, open_end: bool, seed: u64, files: Vec<(String, u64, [u8; 32])> }
+/// A reader of a part, for one thread.
+pub struct Store { core: Arc<Core>, pub bytes: C<u64>, pub reads: C<u64>, base: C<u64>, cache: RefCell<FxHashMap<u64, Rc<Vec<u8>>>> }
+impl std::ops::Deref for Store { type Target = Core; fn deref(&self) -> &Core { &self.core } }
 impl Store {
+    pub fn core(&self) -> Arc<Core> { self.core.clone() }
+    /// Another reader of an open part, without reading anything again.
+    pub fn reader(core: Arc<Core>) -> Store { Store { core, bytes: C::new(0), reads: C::new(0), base: C::new(0), cache: Default::default() } }
     /// Read a small metadata file in full and check it against the manifest.
     fn whole(&self, n: &str) -> Vec<u8> {
         let mut b = vec![];
@@ -596,15 +744,26 @@ impl Store {
         // Open everything now: a merge may delete this part while we are still reading it.
         let (f, map) = (o("cells.bin"), o("map.bin"));
         let small = ["dir.bin", "summary.bin"].map(|n| (n, o(n))).into();
-        let mut s = Store { name: name.clone(), f, map, small, cells: vec![], segs: vec![], open_end: false, seed: 0, bytes: C::new(0), reads: C::new(0), files: files.to_vec(), base: C::new(0), cache: Default::default() };
+        let mut s = Store::reader(Arc::new(Core { name, f, map, small, cells: vec![], segs: vec![], open_end: false, seed: 0, files: files.to_vec() }));
         let b = s.whole("dir.bin");
+        let c = Arc::get_mut(&mut s.core).unwrap();
         let p = &mut 1;
         let mut base = 0;
-        s.open_end = b[0] == 1;
-        s.seed = get_var(&b, p);
-        s.cells = (0..get_var(&b, p)).map(|_| { base += get_var(&b, p); CellPos { base, rules: Blk { off: get_var(&b, p), len: get_var(&b, p) as u32, raw: get_var(&b, p) as u32, sum: get_var(&b, p) as u32 }, raw: 0 } }).collect();
-        s.segs = (0..get_var(&b, p)).map(|_| { let (m, off, n) = (get_var(&b, p), get_var(&b, p), get_var(&b, p)); Seg { m, off, runs: (0..n).map(|_| (get_var(&b, p), get_var(&b, p))).collect() } }).collect();
-        if *p < b.len() { s.cells.iter_mut().for_each(|c| c.raw = get_var(&b, p)) }
+        c.open_end = b[0] == 1;
+        c.seed = get_var(&b, p);
+        c.cells = (0..get_var(&b, p)).map(|_| { base += get_var(&b, p); CellPos { base, rules: Blk { off: get_var(&b, p), len: get_var(&b, p) as u32, raw: get_var(&b, p) as u32, sum: get_var(&b, p) as u32 }, raw: 0, times: None } }).collect();
+        c.segs = (0..get_var(&b, p)).map(|_| { let (m, off, n) = (get_var(&b, p), get_var(&b, p), get_var(&b, p)); Seg { m, off, runs: (0..n).map(|_| (get_var(&b, p), get_var(&b, p))).collect() } }).collect();
+        if *p < b.len() { c.cells.iter_mut().for_each(|c| c.raw = get_var(&b, p)) }
+        if *p < b.len() && get_var(&b, p) == fields::TIME_RULE {
+            for c in &mut c.cells {
+                *p += 1;
+                c.times = match b[*p - 1] {
+                    0 => None,
+                    1 => Some(Times { untimed: get_var(&b, p), ..Times::none() }),
+                    _ => { let (untimed, min) = (get_var(&b, p), unzig(get_var(&b, p))); Some(Times { min, max: min + get_var(&b, p) as i64, untimed }) }
+                };
+            }
+        }
         // A cell outside every filter would be invisible to searches.
         let mut runs: Vec<(u64, u64)> = s.segs.iter().flat_map(|g| g.runs.iter().copied()).collect();
         runs.sort_unstable();
@@ -665,22 +824,22 @@ impl Store {
         }
     }
     fn ids(&self, d: &Dict) -> Option<Vec<u32>> {
-        match &d.ids { Ids::Same => None, Ids::Inline(v) => Some(v.clone()), Ids::Block(b) => Some(unplanes(&self.blk(*b), d.n as usize).into_iter().map(|x| x as u32).collect()) }
+        match &d.ids { Ids::Same => None, Ids::Inline(v) => Some(v.clone()), Ids::Block(b) => Some(unplanes32(&self.blk(*b), d.n as usize)) }
     }
-    fn codes(&self, g: &Group, c: usize, cache: &mut Codes) -> Rc<Vec<u64>> {
+    fn codes(&self, g: &Group, c: usize, cache: &mut Codes) -> Rc<Vec<u32>> {
         if let Some(v) = cache.get(&c) { return v.clone() }
         let Col::Dict(_, how) = &g.cols[c] else { unreachable!() };
         let v = match how {
-            How::Codes(b) => unplanes(&self.blk(*b), g.rows as usize),
+            How::Codes(b) => unplanes32(&self.blk(*b), g.rows as usize),
             How::Dep { src, map, nexc, exc } => {
                 let s = self.codes(g, *src as usize, cache);
                 let Col::Dict(a, _) = &g.cols[*src as usize] else { unreachable!() };
-                let m = unplanes(&self.blk(*map), a.n as usize);
-                let mut v: Vec<u64> = s.iter().map(|&x| m[x as usize]).collect();
+                let m = unplanes32(&self.blk(*map), a.n as usize);
+                let mut v: Vec<u32> = s.iter().map(|&x| m[x as usize]).collect();
                 let e = self.blk(*exc);
                 let (mut p, mut r) = (0, 0i64);
                 let rows: Vec<i64> = (0..*nexc).map(|_| { r += unzig(get_var(&e, &mut p)); r }).collect();
-                for r in rows { v[r as usize] = get_var(&e, &mut p) }
+                for r in rows { v[r as usize] = get_var(&e, &mut p) as u32 }
                 v
             }
         };
@@ -691,24 +850,23 @@ impl Store {
 
     /// Rebuild the given rows of a group (None = all) as complete lines.
     fn rebuild(&self, cl: &[Class], g: &Group, rows: Option<&[u32]>, cache: &mut Codes) -> Strs {
-        enum V<'a> { One(&'a [u8]), Rows(Strs), Coded(Strs, Rc<Vec<u64>>) }
+        enum V<'a> { One(&'a [u8]), Rows(Strs), Coded(Strs, Rc<Vec<u32>>) }
         let n = g.rows as usize;
         let cols: Vec<V> = (0..g.cols.len()).map(|c| match (&g.cols[c], rows) {
             (Col::Const(v), _) => V::One(v),
             (Col::Plain(r), Some(w)) => V::Rows(self.plain_rows(r, w)),
             (Col::Plain(r), None) => V::Rows(self.plain(r)),
-            (Col::TimeRel { src, blk }, _) => {
-                let Col::Plain(r) = &g.cols[*src as usize] else { unreachable!() };
-                let (t, d) = (undelta(&self.blk(r.blk), n), undelta(&self.blk(*blk), n));
+            (k @ Col::TimeRel { .. }, _) => {
+                let t = self.time_rel(g, k);
                 let mut s = Strs::new();
-                let mut put = |i: usize| { write!(s.buf, "{}", t[i] + d[i]).unwrap(); s.end() };
+                let mut put = |i: usize| { put_int(t[i], &mut s.buf); s.end() };
                 match rows { Some(w) => w.iter().for_each(|&i| put(i as usize)), None => (0..n).for_each(&mut put) }
                 V::Rows(s)
             }
             (Col::Dict(d, _), _) => {
                 let (k, ids, cls) = (self.codes(g, c, cache), self.ids(d), &cl[d.class as usize]);
                 match rows {
-                    Some(w) => V::Rows(self.class_rows(cls, &w.iter().map(|&r| { let x = k[r as usize] as u32; ids.as_ref().map_or(x, |i| i[x as usize]) }).collect::<Vec<_>>())),
+                    Some(w) => V::Rows(self.class_rows(cls, &w.iter().map(|&r| { let x = k[r as usize]; ids.as_ref().map_or(x, |i| i[x as usize]) }).collect::<Vec<_>>())),
                     None => V::Coded(self.class_rows(cls, &ids.unwrap_or_else(|| (0..d.n).collect())), k),
                 }
             }
@@ -766,7 +924,7 @@ impl Store {
     }
 
     /// Cells that may contain every one of `toks` (delimiter-free pieces).
-    fn candidates(&self, toks: &[&[u8]]) -> Vec<usize> {
+    pub fn candidates(&self, toks: &[&[u8]]) -> Vec<usize> {
         let hs: Vec<u64> = toks.iter().filter(|t| indexed(t)).map(|t| xxh3_64_with_seed(t, self.seed)).collect();
         if hs.is_empty() { return (0..self.cells.len()).collect() }
         let mut v = vec![];
@@ -818,38 +976,11 @@ impl Store {
         let c = self.enter(ci);
         // (group as in `order`, row within the group, line)
         let mut found: Vec<(u64, u32, Vec<u8>)> = vec![];
-        let nd = &q.needle;
-        // Each shared dictionary is searched once, however many columns use it.
-        let entry: Vec<Vec<u32>> = c.classes.iter().map(|k| match &k.inline {
-            Some(v) => (0..v.len() as u32).filter(|&i| holds(&v[i as usize], &nd.text)).collect(),
-            None if nd.possible(k.vals.ty, k.vals.param) => nd.search(k.vals.ty, k.vals.param, &self.blk(k.vals.blk), k.vals.n as usize, false),
-            None => vec![],
-        }).collect();
+        let entry = self.entries(&c, &q.needle);
         for (gi, g) in c.groups.iter().enumerate() {
             let mut cache = Default::default();
-            let mut hit: Vec<u32> = vec![];
-            for (i, k) in g.cols.iter().enumerate() {
-                match k {
-                    Col::Const(v) => if holds(v, &nd.text) { hit = (0..g.rows).collect(); break },
-                    Col::Plain(r) => if nd.possible(r.ty, r.param) { hit.extend(nd.search(r.ty, r.param, &self.blk(r.blk), r.n as usize, false)) },
-                    Col::TimeRel { src, blk } => if let Some(x) = parse_int(&nd.text) {
-                        let Col::Plain(r) = &g.cols[*src as usize] else { unreachable!() };
-                        let t = undelta(&self.blk(r.blk), g.rows as usize);
-                        hit.extend(undelta(&self.blk(*blk), g.rows as usize).iter().zip(t).enumerate().filter(|(_, (d, t))| t + **d == x as i64).map(|(i, _)| i as u32));
-                    },
-                    Col::Dict(d, _) => {
-                        let e = &entry[d.class as usize];
-                        if e.is_empty() { continue }
-                        let ids = self.ids(d);
-                        let mut on = vec![false; d.n as usize];
-                        let mut any = false;
-                        for (x, o) in on.iter_mut().enumerate() { *o = e.binary_search(&ids.as_ref().map_or(x as u32, |v| v[x])).is_ok(); any |= *o }
-                        if any { hit.extend(self.codes(g, i, &mut cache).iter().enumerate().filter(|(_, &x)| on[x as usize]).map(|(r, _)| r as u32)) }
-                    }
-                }
-            }
+            let hit = self.group_hits(g, &q.needle, &entry, &mut cache);
             if !hit.is_empty() {
-                hit.sort_unstable(); hit.dedup();
                 let s = self.rebuild(&c.classes, g, Some(&hit), &mut cache);
                 found.extend(hit.iter().enumerate().map(|(i, &row)| (row, s.get(i))).filter(|(_, l)| q.confirm(l)).map(|(row, l)| (gi as u64 + 1, row, l.to_vec())));
             }
@@ -858,7 +989,7 @@ impl Store {
         // Lines of one group are in order already. Only a mixture needs the order of the whole cell.
         if found.first().is_some_and(|f| found.iter().any(|x| x.0 != f.0)) {
             let mut next = vec![0u32; c.groups.len() + 1];
-            let mut at: rustc_hash::FxHashMap<(u64, u32), usize> = Default::default();
+            let mut at: FxHashMap<(u64, u32), usize> = Default::default();
             let want: rustc_hash::FxHashSet<(u64, u32)> = found.iter().map(|f| (f.0, f.1)).collect();
             for (i, g) in unplanes(&self.blk(c.order), c.rows as usize).into_iter().enumerate() {
                 let k = (g, next[g as usize]);
@@ -868,6 +999,45 @@ impl Store {
             found.sort_by_key(|f| at[&(f.0, f.1)]);
         }
         out.extend(found.into_iter().map(|f| f.2));
+    }
+    /// Entries of each shared dictionary that hold the text. Each is searched once, however many columns use it.
+    fn entries(&self, c: &Rules, nd: &Needle) -> Vec<Vec<u32>> {
+        c.classes.iter().map(|k| match &k.inline {
+            Some(v) => (0..v.len() as u32).filter(|&i| holds(&v[i as usize], &nd.text)).collect(),
+            None if nd.possible(k.vals.ty, k.vals.param) => nd.search(k.vals.ty, k.vals.param, &self.blk(k.vals.blk), k.vals.n as usize, false),
+            None => vec![],
+        }).collect()
+    }
+    /// Rows of a group with a value that holds the text, in order.
+    fn group_hits(&self, g: &Group, nd: &Needle, entry: &[Vec<u32>], cache: &mut Codes) -> Vec<u32> {
+        let mut hit: Vec<u32> = vec![];
+        for (i, k) in g.cols.iter().enumerate() {
+            match k {
+                Col::Const(v) => if holds(v, &nd.text) { return (0..g.rows).collect() },
+                Col::Plain(r) => if nd.possible(r.ty, r.param) { hit.extend(nd.search(r.ty, r.param, &self.blk(r.blk), r.n as usize, false)) },
+                Col::TimeRel { .. } => if let Some(x) = parse_int(&nd.text) {
+                    hit.extend(self.time_rel(g, k).into_iter().enumerate().filter(|&(_, t)| t == x as i64).map(|(i, _)| i as u32));
+                },
+                Col::Dict(d, _) => {
+                    let e = &entry[d.class as usize];
+                    if e.is_empty() { continue }
+                    let ids = self.ids(d);
+                    let mut on = vec![false; d.n as usize];
+                    let mut any = false;
+                    for (x, o) in on.iter_mut().enumerate() { *o = e.binary_search(&ids.as_ref().map_or(x as u32, |v| v[x])).is_ok(); any |= *o }
+                    if any { hit.extend(self.codes(g, i, cache).iter().enumerate().filter(|(_, &x)| on[x as usize]).map(|(r, _)| r as u32)) }
+                }
+            }
+        }
+        hit.sort_unstable();
+        hit.dedup();
+        hit
+    }
+    fn time_rel(&self, g: &Group, c: &Col) -> Vec<i64> {
+        let Col::TimeRel { src, blk } = c else { unreachable!() };
+        let Col::Plain(r) = &g.cols[*src as usize] else { unreachable!() };
+        let n = g.rows as usize;
+        undelta(&self.blk(r.blk), n).iter().zip(undelta(&self.blk(*blk), n)).map(|(t, d)| t + d).collect()
     }
 
     /// Count rows where JSON `key` == `val`. Returns (count, cells that had to be opened).
@@ -908,7 +1078,7 @@ impl Store {
                     let v = self.class_rows(&c.classes[d.class as usize], &self.ids(d).unwrap_or_else(|| (0..d.n).collect()));
                     match (0..v.len()).find(|&i| v.get(i) == val) {
                         None => 0,
-                        Some(x) => match &d.counts { Some(m) => m[x] as u64, None => self.codes(g, k, &mut Default::default()).iter().filter(|&&y| y == x as u64).count() as u64 },
+                        Some(x) => match &d.counts { Some(m) => m[x] as u64, None => self.codes(g, k, &mut Default::default()).iter().filter(|&&y| y == x as u32).count() as u64 },
                     }
                 }
             };
@@ -916,13 +1086,86 @@ impl Store {
         if c.raw_rows > 0 {
             for l in self.blk(c.rawb).split(|&b| b == b'\n') {
                 let (mut s, mut t) = (vec![], vec![]);
-                if lex(l, &mut s, &mut t) != Lexed::Raw && key_col(&s, key).is_some_and(|k| &l[t[k].0 as usize..t[k].1 as usize] == val) { n += 1 }
+                lex_any(l, &mut s, &mut t);
+                if key_col(&s, key).is_some_and(|k| &l[t[k].0 as usize..t[k].1 as usize] == val) { n += 1 }
             }
         }
         n
     }
 
     pub fn ends_open(&self) -> bool { self.open_end }
+    pub fn cell_times(&self, ci: usize) -> Option<Times> { self.cells[ci].times }
+    pub fn view(&self, ci: usize) -> View<'_> { let r = self.enter(ci); View { st: self, codes: r.groups.iter().map(|_| Default::default()).collect(), r } }
+}
+
+/// A column of a group, as stored. `Class`: every row refers to an entry of a dictionary of the cell.
+pub enum Data { Const(Vec<u8>), Class(u16), Int(Vec<i64>), Time(Vec<i64>), Str(Strs) }
+/// One cell, opened for the search engine. Groups hold the lines that share a skeleton;
+/// `raw` holds the lines that fit no group.
+pub struct View<'a> { st: &'a Store, r: Rules, codes: Vec<RefCell<Codes>> }
+impl View<'_> {
+    pub fn groups(&self) -> usize { self.r.groups.len() }
+    pub fn rows(&self, g: usize) -> usize { self.r.groups[g].rows as usize }
+    pub fn skel(&self, g: usize) -> &[u8] { &self.r.groups[g].skel }
+    pub fn raw(&self) -> Option<Rc<Vec<u8>>> { (self.r.raw_rows > 0).then(|| self.st.blk(self.r.rawb)) }
+    /// For every line of the cell: 0 = next raw line, g + 1 = next row of group g.
+    pub fn order(&self) -> Vec<u32> { if self.r.order.raw == 0 { vec![1; self.r.rows as usize] } else { unplanes32(&self.st.blk(self.r.order), self.r.rows as usize) } }
+    pub fn col(&self, g: usize, c: usize) -> Data {
+        let g = &self.r.groups[g];
+        match &g.cols[c] {
+            Col::Const(v) => Data::Const(v.clone()),
+            Col::Dict(d, _) => Data::Class(d.class),
+            k @ Col::TimeRel { .. } => Data::Int(self.st.time_rel(g, k)),
+            Col::Plain(r) => self.plain(r),
+        }
+    }
+    fn plain(&self, r: &PlainRef) -> Data {
+        let n = r.n as usize;
+        match r.ty {
+            Ty::Time => Data::Time(undelta(&self.st.blk(r.blk), n)),
+            Ty::IntDelta => Data::Int(undelta(&self.st.blk(r.blk), n)),
+            Ty::IntPlane => Data::Int(unplanes(&self.st.blk(r.blk), n).into_iter().map(|x| x as i64).collect()),
+            _ => Data::Str(self.st.plain(r)),
+        }
+    }
+    /// All entries of dictionary `k`.
+    pub fn class(&self, k: u16) -> Data {
+        let c = &self.r.classes[k as usize];
+        match &c.inline { Some(v) => { let mut s = Strs::new(); for x in v { s.buf.extend_from_slice(x); s.end() } Data::Str(s) } None => self.plain(&c.vals) }
+    }
+    /// Entries of the shared dictionary that column `c` uses, with their number of rows if the rules hold it.
+    pub fn used(&self, g: usize, c: usize) -> (Vec<u32>, Option<&[u32]>) {
+        let Col::Dict(d, _) = &self.r.groups[g].cols[c] else { unreachable!() };
+        (self.st.ids(d).unwrap_or_else(|| (0..d.n).collect()), d.counts.as_deref())
+    }
+    /// The dictionary entry of every row.
+    pub fn codes(&self, g: usize, c: usize) -> Rc<Vec<u32>> {
+        let (gr, cache) = (&self.r.groups[g], &mut *self.codes[g].borrow_mut());
+        let v = self.st.codes(gr, c, cache);
+        let Col::Dict(d, _) = &gr.cols[c] else { unreachable!() };
+        match self.st.ids(d) { None => v, Some(ids) => Rc::new(v.iter().map(|&x| ids[x as usize]).collect()) }
+    }
+    /// Rows of a typed column that equal a value, compared as stored. None: the column has to be decoded.
+    pub fn equal(&self, g: usize, c: usize, nd: &Needle) -> Option<Vec<u32>> {
+        let Col::Plain(r) = &self.r.groups[g].cols[c] else { return None };
+        if !nd.possible(r.ty, r.param) { return Some(vec![]) }
+        fixed_width(r.ty, r.param).map(|_| nd.search(r.ty, r.param, &self.st.blk(r.blk), r.n as usize, true))
+    }
+    /// Rows of each group that match a search text.
+    pub fn hits(&self, q: &Query) -> Vec<Vec<u32>> {
+        let e = self.st.entries(&self.r, &q.needle);
+        self.r.groups.iter().zip(&self.codes).map(|(g, k)| {
+            let k = &mut *k.borrow_mut();
+            let mut h = self.st.group_hits(g, &q.needle, &e, k);
+            if !q.whole && !h.is_empty() {
+                let s = self.st.rebuild(&self.r.classes, g, Some(&h), k);
+                let mut i = 0;
+                h.retain(|_| { i += 1; q.confirm(s.get(i - 1)) });
+            }
+            h
+        }).collect()
+    }
+    pub fn lines(&self, g: usize, rows: Option<&[u32]>) -> Strs { self.st.rebuild(&self.r.classes, &self.r.groups[g], rows, &mut self.codes[g].borrow_mut()) }
 }
 
 /// A search text. Columns are searched for its most selective piece; if the text spans several
@@ -936,7 +1179,7 @@ impl Query {
         Query { text: t.to_vec(), needle: Needle::new(best), whole }
     }
     pub fn is_empty(&self) -> bool { self.needle.text.is_empty() }
-    fn parts(&self) -> Vec<&[u8]> { if self.whole { vec![&self.text] } else { pieces(&self.text).collect() } }
+    pub fn parts(&self) -> Vec<&[u8]> { if self.whole { vec![&self.text] } else { pieces(&self.text).collect() } }
     fn confirm(&self, l: &[u8]) -> bool { self.whole || holds(l, &self.text) }
     /// The same test for a line that is not in a cell.
     pub fn line(&self, l: &[u8]) -> bool {
@@ -951,7 +1194,8 @@ pub fn sha256(b: &[u8]) -> [u8; 32] { use sha2::Digest; sha2::Sha256::digest(b).
 /// Helpers for data that has not been sealed into a part yet.
 pub fn line_key_is(l: &[u8], key: &str, val: &[u8]) -> bool {
     let (mut s, mut t) = (vec![], vec![]);
-    lex(l, &mut s, &mut t) != Lexed::Raw && key_col(&s, key).is_some_and(|k| &l[t[k].0 as usize..t[k].1 as usize] == val)
+    lex_any(l, &mut s, &mut t);
+    key_col(&s, key).is_some_and(|k| &l[t[k].0 as usize..t[k].1 as usize] == val)
 }
 
 // ---------------------------------------------------------------- merging

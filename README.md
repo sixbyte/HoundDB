@@ -21,10 +21,11 @@ Baseline: DuckDB 2.0.1 on typed Parquet v2 + zstd level 3.
 | Real logs, text anywhere in the line | HoundDB is 2.4 to 7 times faster; Parquet gets faster when the right column is known |
 | Synthetic logs, rare values (IP, UUID, domain, hash) | HoundDB is 2 to 11 times faster |
 | Synthetic logs, a user spread over the whole log | Similar speed |
-| Peak memory | HoundDB uses less: 92-93 MB against 156-229 MB for ingest |
+| Aggregations (4 threads) | HoundDB is faster in 6 of 9, 1.1 to 1.4 times slower in 3; on 1 thread it is faster in 5 and up to 1.8 times slower in the others |
+| Peak memory | HoundDB uses less: 71-99 MB against 155-195 MB for ingest |
 | Size | Mixed: 4-6 % smaller for the proxy logs, equal for sign-in and 37 % larger for Zeek logs |
 | Size when the original log must stay recoverable | HoundDB is clearly smaller for the proxy and sign-in logs, but larger for Zeek |
-| SQL, ecosystem, maturity | DuckDB wins clearly: HoundDB has none of these |
+| SQL, ecosystem, maturity | DuckDB wins clearly: HoundDB has a small [SPL-like search](docs/search.md) only |
 
 Choose DuckDB and Parquet for general analysis. HoundDB is only interesting when exact-value searches run constantly, or when the original log must stay recoverable.
 
@@ -95,9 +96,18 @@ DuckDB figures include about 15 MB of Python. "First version" is HoundDB before 
 
 | Task | HoundDB, first version | HoundDB | DuckDB |
 |---|---|---|---|
-| Ingest sign-in | 2.29 s, 602 MB | 1.45 s, 93 MB | 2.06 s, 156 MB |
-| Ingest proxy | 3.02 s, 549 MB | 2.79 s, 92 MB | 8.01 s, 229 MB (parses with a regular expression, which is a handicap) |
+| Ingest sign-in | 2.29 s, 602 MB | 1.51 s, 71 MB | 2.62 s, 155 MB |
+| Ingest proxy | 3.02 s, 549 MB | 3.82 s, 99 MB | 10.42 s, 195 MB (parses with a regular expression, which is a handicap) |
 | Search | 14-24 MB | 15 MB | 71-88 MB |
+
+Seconds are CPU time; HoundDB and DuckDB were measured again on a slower machine than the first version. Elapsed time of an ingest, best of four runs on that machine:
+
+| Log | Before parallel ingest | 1 thread | 2 threads (default) | 4 threads |
+|---|---|---|---|---|
+| Sign-in | 1.41 s, 62 MB | 1.43 s, 55 MB | 0.95 s, 73 MB | 0.62 s, 125 MB |
+| Proxy | 3.94 s, 94 MB | 3.44 s, 71 MB | 1.93 s, 100 MB | 1.22 s, 177 MB |
+
+The stored bytes do not depend on the number of threads.
 
 ## How it works
 
@@ -137,9 +147,10 @@ cargo build --release
 mkdir -p data && ./target/release/gen data 25500 1900000   # synthetic logs, about 1.08 GB
 H=./target/release/hounddb
 
-$H ingest data/signin.log store     # append a file as one part
+$H ingest data/signin.log store     # append a file as one part; [cell_mb] [threads] may follow
 $H find   store 198.51.100.77       # text between delimiters; SHOW=1 prints the lines
 $H count  store event New-InboxRule
+$H search store 'result!=success | stats count by user | sort -count'   # SPL-like, see docs/search.md
 $H dump   store                     # original bytes
 $H verify data/signin.log store     # compare with the original file
 $H info   store
@@ -161,7 +172,8 @@ $H feed store2 127.0.0.1:7001
 $H tail 127.0.0.1:7001 [position|end] [store_id]
 ```
 
-The protocol and the rules for a reader are in [docs/feed.md](docs/feed.md).
+Searching, aggregating and field definitions are described in [docs/search.md](docs/search.md).
+The protocol and the rules for a reader of the feed are in [docs/feed.md](docs/feed.md).
 
 Exit code 2 means that the answer is incomplete because stored data is damaged.
 
@@ -178,11 +190,11 @@ python3 bench/real.py <dir with bluecoat.log and zeek.log>   # logs from aktaion
 
 | Log | Acknowledged | Fully sealed | CPU | Memory | Stored |
 |---|---|---|---|---|---|
-| Sign-in, 551 MB | 837 MB/s | 285 MB/s | 1.9 s | 199 MB | 41.7 MB |
-| Proxy, 527 MB | 899 MB/s | 159 MB/s | 3.3 s | 216 MB | 71.9 MB |
+| Sign-in, 551 MB | 643 MB/s | 293 MB/s | 2.4 s | 77 MB | 36.2 MB |
+| Proxy, 527 MB | 637 MB/s | 185 MB/s | 4.8 s | 99 MB | 71.8 MB |
 
 Acknowledged speed is a burst figure: in the long run, receiving slows down to the sealing speed.
-Single-line batches sent one at a time are acknowledged in 0.11 ms (median), 0.22 ms (99th percentile).
+Single-line batches sent one at a time are acknowledged in 0.14 ms (median), 0.48 ms (99th percentile).
 This is a virtual disk, which may acknowledge syncs from a cache. Physical disks will be slower.
 
 **Merging**
@@ -222,7 +234,7 @@ The 551 MB sign-in log received as 324 small parts (64 KB cells, to imitate a la
 
 **Source of the numbers**
 
-- `bench/results.txt` is the output of one `bench/run.sh` run, `bench/real.txt` is the comparison on real logs, and `bench/cell_size.txt` is the cell-size run. All were recorded under the project's earlier name, `rulestore`, when correlation and its timeline layer were still part of the store. The sign-in size of 32.0 MB was measured after they were removed.
+- `bench/results.txt` is the output of one `bench/run.sh` run, `bench/real.txt` is the comparison on real logs, and `bench/cell_size.txt` is the cell-size run. All were recorded under the project's earlier name, `rulestore`, when correlation and its timeline layer were still part of the store. The sign-in size of 32.0 MB was measured after they were removed. The ingest and receiving figures and `bench/search.txt` were measured with the current code.
 - `bench/run.sh` runs a shorter fault test: 2,000 power-loss cases, 3,000 damage cases and one `kill -9` round. The larger counts above come from separate runs.
 - The first-version figures and the zstd-3 size of the original logs were measured separately and are not in those files.
 
@@ -231,7 +243,7 @@ The 551 MB sign-in log received as 324 small parts (64 KB cells, to imitate a la
 - Search works on text between delimiters. `find corp` does not find `corp.example`, field names are not searched, and part of an ISO timestamp is not found.
 - Numbers and times are not in the filters, so searching for a bare number reads every cell.
 - The largest run had about 8,800 tiny cells, or 130 of normal size, so nothing here proves behaviour at petabyte scale. Disk and object-storage latency were not measured.
-- No substring, regular expression or range search.
+- `find` has no substring, regular expression or range search. `search` has wildcards and ranges on fields, but no regular expressions.
 - One machine only: no replication. A lost disk loses the store unless you keep a copy.
 - The map is the largest overhead for small logs with many unique ids (42 % of the Zeek store).
 - The receiver has no authentication or encryption. Keep it on localhost or behind a trusted proxy.
@@ -266,10 +278,11 @@ The 551 MB sign-in log received as 324 small parts (64 KB cells, to imitate a la
 | 実ログで、行全体から文字列を探す検索 | HoundDBが2.4〜7倍速い。探す列が決まっていれば、Parquetはこれより速くなる |
 | 合成ログで、希少な値の検索（IP、UUID、ドメイン、ハッシュ） | HoundDBが2〜11倍速い |
 | 合成ログで、全体に散らばるユーザーの検索 | 同程度 |
-| 最大メモリ | HoundDBが少ない。取り込み時は92〜93MB（DuckDBは156〜229MB） |
+| 集計（4スレッド） | 9種類のうち6種類でHoundDBが速く、3種類で1.1〜1.4倍遅い。1スレッドでは5種類で速く、残りは最大1.8倍遅い |
+| 最大メモリ | HoundDBが少ない。取り込み時は71〜99MB（DuckDBは155〜195MB） |
 | 保存サイズ | 一長一短。プロキシログは4〜6%小さく、サインインログは同じ、Zeekは37%大きい |
 | 原本を復元できるように残す場合の保存サイズ | プロキシとサインインではHoundDBが明確に小さく、Zeekでは大きい |
-| SQL、周辺ツール、成熟度 | DuckDBが明確に優位。HoundDBにはいずれもない |
+| SQL、周辺ツール、成熟度 | DuckDBが明確に優位。HoundDBにあるのは、小規模な[SPL風の検索](docs/search.md#日本語)だけ |
 
 汎用の分析にはDuckDBとParquetが向いています。HoundDBに意味があるのは、完全一致検索を常時大量に回す場合か、原本を復元できる状態で残す必要がある場合です。
 
@@ -339,9 +352,18 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 
 | 処理 | HoundDB初版 | HoundDB | DuckDB |
 |---|---|---|---|
-| サインインログの取り込み | 2.29秒、602MB | 1.45秒、93MB | 2.06秒、156MB |
-| プロキシログの取り込み | 3.02秒、549MB | 2.79秒、92MB | 8.01秒、229MB（正規表現で分解するため不利な条件） |
+| サインインログの取り込み | 2.29秒、602MB | 1.51秒、71MB | 2.62秒、155MB |
+| プロキシログの取り込み | 3.02秒、549MB | 3.82秒、99MB | 10.42秒、195MB（正規表現で分解するため不利な条件） |
 | 検索 | 14〜24MB | 15MB | 71〜88MB |
+
+秒数はCPU時間です。HoundDBとDuckDBは、初版より遅い環境で測り直しました。同じ環境での取り込みの所要時間（4回の最短）は次のとおりです。
+
+| ログ | 並列化の前 | 1スレッド | 2スレッド（標準） | 4スレッド |
+|---|---|---|---|---|
+| サインイン | 1.41秒、62MB | 1.43秒、55MB | 0.95秒、73MB | 0.62秒、125MB |
+| プロキシ | 3.94秒、94MB | 3.44秒、71MB | 1.93秒、100MB | 1.22秒、177MB |
+
+保存される内容は、スレッド数によって変わりません。
 
 ### 仕組み
 
@@ -376,6 +398,7 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 ### 使い方
 
 コマンドは上の [Usage](#usage) と同じです。
+`search` は、SPL風の言語で絞り込みと集計を行います。書き方と項目の定義は [docs/search.md](docs/search.md#日本語) にあります。
 `feed` は、相関エンジンHoundTraceなど、別のプログラムに全行を順番どおりに渡す配信口です。任意の位置から続きを読めます。仕様は [docs/feed.md](docs/feed.md#日本語) にあります。
 `pip install duckdb xxhash && bench/run.sh` で、試験と比較を再実行できます。
 終了コード2は、保存データの破損により結果が不完全であることを示します。
@@ -386,11 +409,11 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 
 | ログ | 受信確認まで | 変換完了まで | CPU | メモリ | 保存サイズ |
 |---|---|---|---|---|---|
-| サインイン 551MB | 837MB/秒 | 285MB/秒 | 1.9秒 | 199MB | 41.7MB |
-| プロキシ 527MB | 899MB/秒 | 159MB/秒 | 3.3秒 | 216MB | 71.9MB |
+| サインイン 551MB | 643MB/秒 | 293MB/秒 | 2.4秒 | 77MB | 36.2MB |
+| プロキシ 527MB | 637MB/秒 | 185MB/秒 | 4.8秒 | 99MB | 71.8MB |
 
 受信確認の速度は一時的な値で、受信が続くと変換の速度まで下がります。
-1行ずつ送った場合の確認応答は、中央値0.11ms、99パーセンタイル0.22msです。仮想ディスクでの値なので、実機のディスクでは遅くなります。
+1行ずつ送った場合の確認応答は、中央値0.14ms、99パーセンタイル0.48msです。仮想ディスクでの値なので、実機のディスクでは遅くなります。
 
 **統合**
 
@@ -429,7 +452,7 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 
 **数値の出所**
 
-- `bench/results.txt` は `bench/run.sh` 1回分の出力、`bench/real.txt` は実ログでの比較、`bench/cell_size.txt` はセルサイズの計測結果です。いずれも旧名 `rulestore` の時点の記録で、当時は相関分析と時系列層を含んでいました。サインインログの32.0MBは、それらを外した後の計測値です。
+- `bench/results.txt` は `bench/run.sh` 1回分の出力、`bench/real.txt` は実ログでの比較、`bench/cell_size.txt` はセルサイズの計測結果です。いずれも旧名 `rulestore` の時点の記録で、当時は相関分析と時系列層を含んでいました。サインインログの32.0MBは、それらを外した後の計測値です。取り込みと受信の値、`bench/search.txt` は、現在のコードで計測しました。
 - `bench/run.sh` の障害試験は短縮版です（停電2,000件、破損3,000件、`kill -9` は1巡）。上の件数は、別に実行した試験のものです。
 - 初版の値と、原本のzstd-3圧縮サイズは別に計測したもので、これらのファイルには含まれません。
 
@@ -438,7 +461,7 @@ DuckDBの値にはPython分の約15MBを含みます。「初版」は最適化�
 - 検索の単位は区切り文字で囲まれた文字列です。`corp` で `corp.example` は見つかりません。項目名と、ISO形式の時刻の一部も検索できません。
 - 数値と時刻はフィルタに入らないため、数値だけの検索は全セルを読みます。
 - 最大でも、通常サイズで130セル、極小サイズで約8,800セルの試験です。PB規模の挙動や、ディスク・オブジェクトストレージの遅延は確認していません。
-- 部分一致、正規表現、範囲検索はできません。
+- `find` では部分一致、正規表現、範囲検索はできません。`search` では項目に対するワイルドカードと範囲指定が使えますが、正規表現は使えません。
 - 1台構成で、複製機能はありません。複製がなければ、ディスクの故障でストアを失います。
 - 固有IDの多い小さなログでは、地図層の割合が大きくなります（Zeekでは容量の42%）。
 - 受信口に認証と暗号化はありません。localhostか、信頼できるプロキシの内側で使ってください。

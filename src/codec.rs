@@ -67,6 +67,12 @@ pub fn planes(v: &[u64]) -> (u8, Vec<u8>) {
     }
     (w as u8, o)
 }
+pub fn planes32(v: &[u32]) -> Vec<u8> {
+    let w = (32 - v.iter().copied().max().unwrap_or(0).leading_zeros()).div_ceil(8).max(1) as usize;
+    let mut o = Vec::with_capacity(v.len() * w);
+    (0..w).for_each(|k| o.extend(v.iter().map(|x| (x >> (8 * k)) as u8)));
+    o
+}
 pub fn unplanes(b: &[u8], n: usize) -> Vec<u64> {
     let mut v = vec![0u64; n];
     if n > 0 {
@@ -77,6 +83,16 @@ pub fn unplanes(b: &[u8], n: usize) -> Vec<u64> {
         }
     }
     v
+}
+
+/// The same for values that are known to fit into 32 bits.
+pub fn unplanes32(b: &[u8], n: usize) -> Vec<u32> {
+    if n == 0 { return vec![] }
+    match b.len() / n {
+        1 => b[..n].iter().map(|&x| x as u32).collect(),
+        2 => b[..n].iter().zip(&b[n..2 * n]).map(|(&x, &y)| x as u32 | (y as u32) << 8).collect(),
+        _ => unplanes(b, n).into_iter().map(|x| x as u32).collect(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -174,6 +190,19 @@ fn hex_out(b: &[u8], o: &mut Vec<u8>) {
     }
 }
 
+/// Decimal digits. Much faster than `write!`, and used for every number of a rebuilt line.
+pub fn put_int(v: i64, o: &mut Vec<u8>) {
+    let (mut b, mut i, mut x) = ([0u8; 20], 20, v.unsigned_abs());
+    loop {
+        i -= 1;
+        b[i] = b'0' + (x % 10) as u8;
+        x /= 10;
+        if x == 0 { break }
+    }
+    if v < 0 { o.push(b'-') }
+    o.extend_from_slice(&b[i..]);
+}
+
 /// Column of byte strings.
 #[derive(Default)]
 pub struct Strs { pub buf: Vec<u8>, pub off: Vec<u32> }
@@ -185,7 +214,7 @@ impl Strs {
 }
 
 pub struct Plain { pub ty: Ty, pub param: u16, pub raw: Vec<u8>, pub packed: Vec<u8> }
-fn plain(ty: Ty, param: u16, raw: Vec<u8>) -> Plain {
+pub fn plain(ty: Ty, param: u16, raw: Vec<u8>) -> Plain {
     let packed = if matches!(ty, Ty::Uuid | Ty::Hex | Ty::Ip) { pack_ids(&raw) } else { pack(&raw) };
     Plain { ty, param, raw, packed }
 }
@@ -259,10 +288,10 @@ pub fn decode_plain(ty: Ty, param: u16, raw: &[u8], n: usize) -> Strs {
     s.off.reserve(n);
     match ty {
         Ty::Time => for t in undelta(raw, n) { write_time(t, &mut s.buf); s.end() },
-        Ty::IntDelta => for t in undelta(raw, n) { write!(s.buf, "{t}").unwrap(); s.end() },
-        Ty::IntPlane => for t in unplanes(raw, n) { write!(s.buf, "{t}").unwrap(); s.end() },
+        Ty::IntDelta => for t in undelta(raw, n) { put_int(t, &mut s.buf); s.end() },
+        Ty::IntPlane => for t in unplanes(raw, n) { put_int(t as i64, &mut s.buf); s.end() },
         Ty::Dec => for t in undelta(raw, n) { let p = 10i64.pow(param as u32); write!(s.buf, "{}.{:0w$}", t / p, t % p, w = param as usize).unwrap(); s.end() },
-        Ty::Ip => for c in raw.chunks_exact(4) { write!(s.buf, "{}.{}.{}.{}", c[0], c[1], c[2], c[3]).unwrap(); s.end() },
+        Ty::Ip => for c in raw.chunks_exact(4) { for (i, &x) in c.iter().enumerate() { if i > 0 { s.buf.push(b'.') } put_int(x as i64, &mut s.buf) } s.end() },
         Ty::Uuid => for c in raw.chunks_exact(16) {
             for (i, r) in [0..4, 4..6, 6..8, 8..10, 10..16].into_iter().enumerate() {
                 if i > 0 { s.buf.push(b'-') }
@@ -296,11 +325,11 @@ pub fn decode_rows(ty: Ty, param: u16, raw: &[u8], n: usize, rows: &[u32]) -> St
     }
     match ty {
         Ty::Time => { let t = undelta(raw, n); for &r in rows { write_time(t[r as usize], &mut s.buf); s.end() } }
-        Ty::IntDelta => { let t = undelta(raw, n); for &r in rows { write!(s.buf, "{}", t[r as usize]).unwrap(); s.end() } }
+        Ty::IntDelta => { let t = undelta(raw, n); for &r in rows { put_int(t[r as usize], &mut s.buf); s.end() } }
         Ty::Dec => { let t = undelta(raw, n); for &r in rows { let (t, p) = (t[r as usize], 10i64.pow(param as u32)); write!(s.buf, "{}.{:0w$}", t / p, t % p, w = param as usize).unwrap(); s.end() } }
         Ty::IntPlane => for &r in rows {
             let v = raw.chunks_exact(n).enumerate().fold(0u64, |v, (k, p)| v | (p[r as usize] as u64) << (8 * k));
-            write!(s.buf, "{v}").unwrap(); s.end()
+            put_int(v as i64, &mut s.buf); s.end()
         },
         _ => {
             let mut p = 0;

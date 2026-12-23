@@ -1,0 +1,155 @@
+# HoundDB search
+
+[日本語](#日本語)
+
+A search language with the names and the meaning of Splunk's SPL, as far as it goes. This is the first of three phases.
+
+```sh
+H=./target/release/hounddb
+$H search store 'event=SignIn result!=success earliest=-24h | stats count dc(ip) as ips by user | where ips>3 | sort -count'
+$H search store 'status>=500 | timechart span=1h count by host' --fields fields.conf --json
+$H search store '"New-InboxRule" user=u0001* | head 20'
+```
+
+| Option | Meaning |
+|---|---|
+| `--fields file` | field definitions; the default is `<store>/fields.conf` if it exists |
+| `--tz +09:00` | zone for day boundaries and for times without a zone; default UTC |
+| `--now time` | what relative times refer to |
+| `--limit rows` | rows in the answer, default 10,000; 0 = all |
+| `--timeout s`, `--threads n` | stop early; threads to use, default all processors |
+| `--json`, `--time` | JSON instead of tab-separated values; time and bytes read on stderr |
+
+Exit code 2: the answer is incomplete, because of damage or a timeout. Logs that were just received are searched as well.
+
+## Language
+
+A search is a filter followed by commands, joined with `|`. Without a command that aggregates, the answer is the lines in arrival order.
+
+**Filter**
+
+| Form | Meaning |
+|---|---|
+| `198.51.100.77`, `"New-InboxRule"` | lines with this text between delimiters, as in `find` |
+| `field=value`, `!=`, `<`, `<=`, `>`, `>=` | compared as numbers if both sides are numbers |
+| `host=cdn*` | `*` stands for any text |
+| `field IN (a, b*)` | one of these |
+| `earliest=-7d@d latest=now` | time range, `latest` excluded: relative, `@` rounds down, ISO date or Unix time; applies to the whole search |
+| `NOT`, `OR`, `AND`, `( )` | a blank means AND. As in SPL, **OR binds tighter than AND here** |
+
+**Commands**
+
+| Command | Notes |
+|---|---|
+| `where <condition>` | `field > 5`, `a = b`, `field = "text"`, `like(field, "u0%")`, `isnull(f)`, `isnotnull(f)`. AND binds tighter than OR |
+| `fields a, b` / `fields - a` | keep or remove columns |
+| `stats <functions> [by fields]` | `count`, `count(f)`, `sum`, `avg`, `min`, `max`, `dc`; `as name` renames |
+| `timechart [span=1h] [limit=10] <functions> [by field]` | without `span`, at most about 100 intervals; series beyond `limit` become `OTHER`, 0 = all |
+| `top [n] fields [by fields]`, `rare` | with `count` and `percent` |
+| `sort [n] -count, user` | `-` = descending |
+| `head [n]` | default 10; stops reading early where possible |
+
+## Fields
+
+Members of JSON lines are fields without any setup; nested names are joined, as in `net.port`. Every line also has `_time`, `_raw` and `_pos` (its position in the [feed](feed.md)).
+
+Other formats need a definition. It is applied when searching, so it can be changed at any time without ingesting again:
+
+```
+line proxy = <time> <ip> <user> <method> <url> <status> <bytes> <dur> "<ua>" <hash> <cat>
+field url = <scheme>://<host>/<path>
+field url = <scheme>://<host>
+time = time
+```
+
+`line` describes a whole line, `field` splits a value further. `<name*>` may contain blanks, `<_>` is skipped. Several definitions are tried in order.
+
+`_time` is a well-known JSON member (`time`, `timestamp`, `@timestamp`, `eventTime`, ...), otherwise the first value of the line. `time = field` overrides this, but cells can then no longer be skipped by time.
+
+## JSON answer
+
+| Key | Content |
+|---|---|
+| `columns` | `[{"name", "type"}]` |
+| `rows` | one array per row, in the order of `columns` |
+| `complete` | false if anything is missing because of damage or a stop |
+| `damaged`, `stopped` | what could not be read; `"timeout"`, `"cancelled"` or null |
+| `truncated` | there were more rows than `--limit` |
+| `untimed` | lines without a time that a time range left out |
+| `cells`, `cells_read`, `bytes_read` | cost of the search |
+
+## Differences from SPL and limits
+
+- Values are **case-sensitive**; SPL ignores case in searches.
+- `sort` has no limit of 10,000 rows. More than 5 million groups, distinct values or sorted rows is an error, never a partial answer.
+- An unknown column after an aggregation is an error, not an empty result.
+- `null` in JSON counts as missing. JSON arrays and members written with a blank before the colon are not extracted.
+- JSON lines with four or more tabs are treated as tab-separated text.
+- No automatic extraction of `key=value` text, no arithmetic and no CIDR ranges yet.
+- `eval`, `rex`, `bin`, `dedup`, `lookup`, `eventstats`, `streamstats`, `join` and `append` are planned but not available. They give an error.
+- There is no network interface for searches yet, and no user permissions.
+
+## Speed
+
+Medians, warm cache, against DuckDB on typed Parquet (the faster of two row-group sizes). Results are equal. Output of `bench/search.py`, in `bench/search.txt`:
+
+| Aggregation | 1 thread, HoundDB / DuckDB | 4 threads |
+|---|---|---|
+| count by country | 0.4 / 6.7 ms | 0.4 / 3.8 ms |
+| failed sign-ins by user | 13.4 / 9.6 ms | 6.3 / 5.6 ms |
+| latency by app | 12.1 / 10.7 ms | 5.1 / 5.9 ms |
+| events per hour | 16.5 / 27.2 ms | 8.4 / 15.1 ms |
+| iPhone by user | 10.8 / 12.3 ms | 4.5 / 6.9 ms |
+| 5xx bytes by host | 64.8 / 37.1 ms | 29.4 / 21.5 ms |
+| bytes by user | 54.4 / 30.3 ms | 21.9 / 15.5 ms |
+| login URLs by host | 94.6 / 155.6 ms | 30.9 / 59.9 ms |
+| status per hour | 52.6 / 53.5 ms | 16.8 / 21.3 ms |
+
+HoundDB is slower where a column has many different values that all must be decoded: bytes per user or host. It reads the original lines' values, while Parquet holds separate typed columns.
+A search used at most 22 MB of memory in these tests; DuckDB used 71 to 131 MB, of which about 60 MB is an idle Python process with DuckDB.
+
+`tests/search.py` compares random searches with a plain Python evaluation, on sealed, unsealed and mixed stores.
+
+## 日本語
+
+SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ）。3段階のうちの1段階目にあたります。コマンドの例とオプションは[上](#hounddb-search)と同じです。
+
+検索は「絞り込み」と、`|` でつなぐコマンドで書きます。集計コマンドがなければ、該当行を到着順に返します。受信した直後のログも対象です。終了コード2は、破損や時間切れで結果が不完全であることを示します。
+
+**絞り込み**
+
+| 書き方 | 意味 |
+|---|---|
+| `198.51.100.77`、`"New-InboxRule"` | 区切り文字で囲まれたこの文字列を含む行（`find` と同じ） |
+| `field=value`、`!=`、`<`、`<=`、`>`、`>=` | 両方が数値なら数値として比較 |
+| `host=cdn*` | `*` は任意の文字列 |
+| `field IN (a, b*)` | いずれかに一致 |
+| `earliest=-7d@d latest=now` | 期間（`latest` は含まない）。相対指定、`@` で切り捨て、ISO形式、Unix時刻。検索全体に効く |
+| `NOT`、`OR`、`AND`、`( )` | 空白はAND。SPLと同じく、**ここではORがANDより先に結び付く** |
+
+**コマンド**
+
+| コマンド | 補足 |
+|---|---|
+| `where <条件>` | `field > 5`、`a = b`、`field = "text"`、`like(field, "u0%")`、`isnull(f)`、`isnotnull(f)`。こちらはANDが先 |
+| `fields a, b` / `fields - a` | 列を残す・除く |
+| `stats <関数> [by 項目]` | `count`、`count(f)`、`sum`、`avg`、`min`、`max`、`dc`。`as` で改名 |
+| `timechart [span=1h] [limit=10] <関数> [by 項目]` | `span` がなければ約100区間以内。`limit` を超えた系列は `OTHER`（0は無制限） |
+| `top [n] 項目 [by 項目]`、`rare` | `count` と `percent` を付ける |
+| `sort [n] -count, user` | `-` は降順 |
+| `head [n]` | 標準は10。可能なら読み取りを途中でやめる |
+
+**項目**：JSONの項目は設定なしで使えます（入れ子は `net.port` の形）。どの行にも `_time`、`_raw`、`_pos`（[feed](feed.md#日本語)での位置）があります。その他の書式は、[上の例](#fields)のように `<store>/fields.conf` で定義します。定義は検索時に適用するため、変更しても取り込み直しは不要です。`time = 項目名` で時刻の項目を指定できますが、その場合は期間によるセルの読み飛ばしが効きません。
+
+**SPLとの違いと制約**
+
+- 値の**大文字と小文字を区別します**（SPLの検索は区別しません）。
+- `sort` に1万行の上限はありません。グループ、異なる値、並べ替える行が500万を超えるとエラーになり、途中までの結果は返しません。
+- 集計後に存在しない列を指定するとエラーになります。
+- JSONの `null` は「値なし」として扱います。配列と、コロンの前に空白がある項目は取り出しません。
+- タブを4つ以上含むJSON行は、タブ区切りの文字列として扱います。
+- `key=value` 形式の自動抽出、算術式、CIDR指定はまだありません。
+- `eval`、`rex`、`bin`、`dedup`、`lookup`、`eventstats`、`streamstats`、`join`、`append` は計画中で、現時点ではエラーになります。
+- 検索用のネットワーク窓口と利用者ごとの権限は、まだありません。
+
+**速度**：[上の表](#speed)のとおりです。結果はDuckDBと一致します。値の種類が多い列をすべて読む集計（ユーザー別・ホスト別の通信量）では、DuckDBのほうが速くなります。検索時の最大メモリは、この試験では22MB以下でした。
