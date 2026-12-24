@@ -114,13 +114,15 @@ flowchart LR
 
 [すべての制約](docs/design.ja.md#制約)は設計の文書にあります。
 
-## 試験
+## 比較試験
+
+DuckDBとの比較を再実行します。次のPythonパッケージは試験用のスクリプトだけが使い、HoundDB自体には不要です。
 
 ```sh
 pip install duckdb xxhash && bench/run.sh
 ```
 
-ビルドの後、異常終了、破損、検索の試験と、DuckDBとの比較を実行します。`data/proxy.log` がなければ、約1.08GBの合成ログを作ります。
+異常終了、破損、検索の試験も、あわせて実行します。`data/proxy.log` がなければ、約1.08GBの合成ログを作ります。
 
 ## ライセンス
 
