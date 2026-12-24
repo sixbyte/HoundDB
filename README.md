@@ -114,13 +114,15 @@ The files, the order of writes and the behaviour after a crash are described in 
 
 The [full list](docs/design.md#limits) is part of the design notes.
 
-## Tests
+## Comparison tests
+
+This repeats the comparison with DuckDB. Only the test scripts need these Python packages; HoundDB itself does not.
 
 ```sh
 pip install duckdb xxhash && bench/run.sh
 ```
 
-This builds everything and runs the crash, damage and search tests, then the comparison with DuckDB. It creates about 1.08 GB of synthetic logs unless `data/proxy.log` already exists.
+The script also runs the crash, damage and search tests. It creates about 1.08 GB of synthetic logs unless `data/proxy.log` already exists.
 
 ## License
 
