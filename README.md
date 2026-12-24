@@ -53,7 +53,7 @@ session                               user                       countries  seen
 06542148-e5a7-4c32-8d40-c17080877f10  u00957@corp.example.co.jp  2          JP\nUS
 ```
 
-The output is tab-separated and aligned here for reading; `--json` gives JSON. The whole language is in the [search guide](docs/search.md).
+The output is tab-separated and aligned here for reading, with `\n` between the values of a list; `--json` gives JSON. The whole language is in the [search guide](docs/search.md).
 
 ## How it compares
 
@@ -83,7 +83,7 @@ flowchart LR
     W --> R{Find the rules}
     R -->|explained| S[Rules<br/>line shapes, constants, dependencies]
     R -->|not explained| D[Residual<br/>typed, compressed values]
-    R --> M[Map and summary<br/>what is where, how many]
+    R --> M[Map and summary<br/>what is where,<br/>how many]
     S & D & M --> P[(Immutable part)]
 ```
 
