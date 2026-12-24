@@ -24,6 +24,7 @@ $H search store '| rex field=url "[?&]id=(?<id>\d+)" | dedup id | table _time us
 | `--ignore-case` | the search in front and `search` ignore the case of ASCII letters; `where` and `eval` never do |
 | `--lookups dir` | directory with the files for `lookup`; the default is `<store>/lookups` |
 | `--temp dir`, `--max-held n` | directory for [temporary files](#many-groups), default `$TMPDIR` or `/tmp`; rows and groups in memory, default 5 million |
+| `--temp-keep-free-gb n`, `--temp-max-gb n` | space that temporary files must leave free, default 0.54; most that those of one search may take, default no limit |
 | `--timeout s`, `--threads n` | stop early; threads to use, default all processors |
 | `--json`, `--time` | JSON instead of tab-separated values; time and bytes read on stderr |
 
@@ -148,7 +149,7 @@ Rows are in the order of arrival unless they are sorted. `values`, `list`, `mode
 
 `stats ... by session` can have more groups than fit into memory. From a million groups on, they go to temporary files and are put together piece by piece. What follows `stats` is applied to each piece as far as possible, so `| stats count by session | where count > 100` or `| stats count by session | sort 10 -count` work with any number of groups, as does a second `stats`.
 
-The files have no name in the directory, are readable only by the same user, and disappear with the search, even after a crash. A search that would leave less than 512 MB free there ends with an error. Example with one group for each of 1.9 million lines: 8.4 s and 1,044 MB when everything is held in memory, 2.5 s and 502 MB with files.
+The files have no name in the directory, are readable only by the same user, and disappear with the search, even after a crash. A search that would leave less than 537 MB free there (`--temp-keep-free-gb`), or need more than `--temp-max-gb`, ends with an error; nothing else is affected. If logs are received on the same disk, keep more free than the receiver needs. Example with one group for each of 1.9 million lines: 8.4 s and 1,044 MB when everything is held in memory, 2.5 s and 502 MB with files.
 
 ## Expressions
 
@@ -329,7 +330,7 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 
 `values`、`list`、`mode`、パーセンタイルには `window` か `time_window` が必要です。
 
-**グループが多い集計**：`stats ... by session` のグループが100万を超えると、一時ファイルに分けて少しずつまとめます。続く `where`、件数付きの `sort`、2つ目の `stats` なども分割したまま処理するため、グループ数に上限はありません。一時ファイルは名前を持たず、同じ利用者しか読めず、検索が終われば（異常終了でも）消えます。置き場所は `--temp`（標準は `$TMPDIR` か `/tmp`）で、空きが512MBを切る場合はエラーになります。190万行をすべて別グループにした例では、全部をメモリに置くと8.4秒・1,044MB、ファイルを使うと2.5秒・502MBでした。
+**グループが多い集計**：`stats ... by session` のグループが100万を超えると、一時ファイルに分けて少しずつまとめます。続く `where`、件数付きの `sort`、2つ目の `stats` なども分割したまま処理するため、グループ数に上限はありません。一時ファイルは名前を持たず、同じ利用者しか読めず、検索が終われば（異常終了でも）消えます。置き場所は `--temp`（標準は `$TMPDIR` か `/tmp`）で、空きが537MB（`--temp-keep-free-gb` で変更）を切る場合や、1つの検索で `--temp-max-gb` を超える場合は、その検索だけがエラーになります。受信と同じディスクに置くときは、受信側が必要とする空きより多く残してください。190万行をすべて別グループにした例では、全部をメモリに置くと8.4秒・1,044MB、ファイルを使うと2.5秒・502MBでした。
 
 **式**：使える演算子と関数は[上の表](#expressions)のとおりです。文字列は二重引用符、`-` などを含む項目名は一重引用符で囲みます。
 
