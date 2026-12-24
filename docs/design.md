@@ -14,7 +14,7 @@ A store is a set of immutable parts, a receive log, and a manifest that says whi
 | Rules | end of each cell in `cells.bin` | Line skeletons, constants, dictionaries shared by similar columns, column dependencies |
 | Map | `part-*/map.bin` | Bit-sliced membership filter, 30 bits per key, seeded per store |
 | Summary | `part-*/summary.bin` | Value counts per JSON key for every 64 cells |
-| Receive log | `wal-*` | Batches not yet turned into a part; searchable at once |
+| Receive log | `wal-*` | Batches not yet turned into a part; searchable at once. A reader checks each record once, keeps only its place, and later checks only what was added |
 | Manifest | `MANIFEST-*.a`, `.b` | Parts, file hashes, consumed log position, last batch per client; written twice |
 
 Skeletons are discovered from quoting and delimiters, without a log-format definition.

@@ -1,5 +1,5 @@
 //! Typed value encodings ("plain" blocks) and byte-level helpers.
-use crate::lexer::{holds, parse_time, write_time};
+use crate::lexer::{parse_time, write_time, Term};
 use std::cell::RefCell;
 
 pub const LEVEL: i32 = 3;
@@ -381,14 +381,14 @@ pub fn decode_rows(ty: Ty, param: u16, raw: &[u8], n: usize, rows: &[u32]) -> St
 }
 
 /// A search token pre-parsed into every type, so most columns are rejected without I/O.
-pub struct Needle { pub text: Vec<u8>, time: bool, int: bool, dec: Option<u16>, ip: Option<[u8; 4]>, uuid: Option<Vec<u8>>, hex: Option<Vec<u8>> }
+pub struct Needle { pub text: Vec<u8>, pub word: Term, time: bool, int: bool, dec: Option<u16>, ip: Option<[u8; 4]>, uuid: Option<Vec<u8>>, hex: Option<Vec<u8>> }
 impl Needle {
     pub fn new(t: &[u8]) -> Self {
         let mut u = vec![];
         let mut h = vec![];
         let uuid = uuid_into(t, &mut u).map(|_| u);
         let hex = (t.len() >= 16 && t.len() % 2 == 0 && hex_into(t, &mut h).is_some()).then_some(h);
-        Needle { text: t.to_vec(), time: parse_time(t).is_some(), int: parse_int(t).is_some(), dec: parse_dec(t).map(|d| d.1), ip: parse_ip(t).map(|x| x.to_be_bytes()), uuid, hex }
+        Needle { text: t.to_vec(), word: Term::new(t), time: parse_time(t).is_some(), int: parse_int(t).is_some(), dec: parse_dec(t).map(|d| d.1), ip: parse_ip(t).map(|x| x.to_be_bytes()), uuid, hex }
     }
     pub fn possible(&self, ty: Ty, param: u16) -> bool {
         match ty {
@@ -421,10 +421,10 @@ impl Needle {
                 let body = &raw[p..];
                 let (mut out, mut from) = (vec![], 0);
                 // One substring pass over all values, then confirm inside the value that was hit.
-                while let Some(i) = memchr::memmem::find(&body[from..], &self.text) {
+                while let Some(i) = self.word.find(&body[from..]) {
                     let r = ends.partition_point(|&e| e <= from + i);
                     let s = if r == 0 { 0 } else { ends[r - 1] };
-                    if holds(&body[s..ends[r]], &self.text) { out.push(r as u32) }
+                    if self.word.within(&body[s..ends[r]]) { out.push(r as u32) }
                     from = ends[r];
                 }
                 out
