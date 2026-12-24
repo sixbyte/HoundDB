@@ -986,21 +986,28 @@ impl Store {
     /// Lines that hold `q` between delimiters, plus the number of candidate cells and any damage.
     pub fn find(&self, q: &Query) -> (Vec<Vec<u8>>, usize, Vec<String>) {
         let mut out = vec![];
-        let (n, bad) = self.find_from(q, 0, |l| out.extend(l));
+        let (n, bad) = self.find_between(q, 0, u64::MAX, |l| out.extend(l));
         (out, n, bad)
     }
-    /// The same, handing out the lines of one cell at a time, so that a common text does not need memory for
-    /// every line that contains it. Cells that end at or before offset `from` of this part are skipped.
-    /// Returns the number of cells opened, and what was damaged.
-    pub fn find_from(&self, q: &Query, from: u64, mut each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) {
+    /// `find_between` without an end.
+    pub fn find_from(&self, q: &Query, from: u64, each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) { self.find_between(q, from, u64::MAX, each) }
+    /// Like `find`, handing out the lines of one cell at a time, so that a common text does not need memory for
+    /// every line that contains it. Cells that end at or before offset `from` of this part are skipped, and so are
+    /// those that begin at or behind `to`. Returns the number of cells opened, and what was damaged.
+    pub fn find_between(&self, q: &Query, from: u64, to: u64, mut each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) {
         // Nothing but delimiters, as in `Db::find`.
         if q.is_empty() { return (0, vec![]) }
         let mut cand = self.candidates(&q.parts());
-        // Parts written by older versions do not record cell sizes. Then there is nothing to skip by.
-        if from > 0 {
-            let mut at = 0;
-            let skip = (0..self.cell_count()).take_while(|&i| self.cell_raw(i).is_some_and(|n| { at += n; at <= from })).count();
-            cand.retain(|&ci| ci >= skip);
+        if from > 0 || to < u64::MAX {
+            // Parts written by older versions do not record cell sizes. Then there is nothing to skip by.
+            let (mut at, mut first, mut end) = (0, 0, self.cell_count());
+            for i in 0..end {
+                if at >= to { end = i; break }
+                let Some(n) = self.cell_raw(i) else { break };
+                at += n;
+                if at <= from { first = i + 1 }
+            }
+            cand.retain(|&ci| ci >= first && ci < end);
         }
         let mut bad = vec![];
         for &ci in &cand {
