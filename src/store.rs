@@ -993,6 +993,8 @@ impl Store {
     /// every line that contains it. Cells that end at or before offset `from` of this part are skipped.
     /// Returns the number of cells opened, and what was damaged.
     pub fn find_from(&self, q: &Query, from: u64, mut each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) {
+        // Nothing but delimiters, as in `Db::find`.
+        if q.is_empty() { return (0, vec![]) }
         let mut cand = self.candidates(&q.parts());
         // Parts written by older versions do not record cell sizes. Then there is nothing to skip by.
         if from > 0 {
