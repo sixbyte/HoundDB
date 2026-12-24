@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 434" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', 'Hiragino Sans', 'Noto Sans JP', Meiryo, sans-serif" role="img" aria-label="Finding text anywhere in a line of real logs">
+<rect width="820" height="434" fill="#ffffff"/>
+<text x="20" y="32" font-size="18" font-weight="600" fill="#191919">Finding text anywhere in a line of real logs</text>
+<text x="20" y="54" font-size="13" fill="#666666">Milliseconds, shorter is better</text>
+<rect x="20" y="70" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="39" y="81" font-size="13" fill="#191919">HoundDB</text>
+<rect x="190" y="70" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="209" y="81" font-size="13" fill="#191919">Parquet, columns</text>
+<rect x="360" y="70" width="12" height="12" rx="3" fill="#00b894"/>
+<text x="379" y="81" font-size="13" fill="#191919">Parquet, raw lines</text>
+<text x="196" y="123" text-anchor="end" font-size="14" fill="#191919">Common host</text>
+<text x="196" y="141" text-anchor="end" font-size="12" fill="#666666">Blue Coat proxy, 46,083 rows</text>
+<path d="M210 104h152.25a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-152.25z" fill="#257de0"/>
+<text x="373.25" y="115.5" font-size="12" font-weight="600" fill="#191919">125</text>
+<path d="M210 120h453.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-453.5z" fill="#f47230"/>
+<text x="674.5" y="131.5" font-size="12" fill="#191919">366</text>
+<path d="M210 136h509.75a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-509.75z" fill="#00b894"/>
+<text x="730.75" y="147.5" font-size="12" fill="#191919">411</text>
+<text x="196" y="189" text-anchor="end" font-size="14" fill="#191919">Less common host</text>
+<text x="196" y="207" text-anchor="end" font-size="12" fill="#666666">Blue Coat proxy, 4,511 rows</text>
+<path d="M210 170h123.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-123.5z" fill="#257de0"/>
+<text x="344.5" y="181.5" font-size="12" font-weight="600" fill="#191919">102</text>
+<path d="M210 186h306a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-306z" fill="#f47230"/>
+<text x="527" y="197.5" font-size="12" fill="#191919">248</text>
+<path d="M210 202h449.75a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-449.75z" fill="#00b894"/>
+<text x="670.75" y="213.5" font-size="12" fill="#191919">363</text>
+<text x="196" y="255" text-anchor="end" font-size="14" fill="#191919">Absent host</text>
+<text x="196" y="273" text-anchor="end" font-size="12" fill="#666666">Blue Coat proxy, 0 rows</text>
+<path d="M210 236h0a1.5 1.5 0 0 1 1.5 1.5v11a1.5 1.5 0 0 1 -1.5 1.5h-0z" fill="#257de0"/>
+<text x="218.5" y="247.5" font-size="12" font-weight="600" fill="#191919">0.02</text>
+<path d="M210 252h307.25a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-307.25z" fill="#f47230"/>
+<text x="528.25" y="263.5" font-size="12" fill="#191919">249</text>
+<path d="M210 268h518.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-518.5z" fill="#00b894"/>
+<text x="739.5" y="279.5" font-size="12" fill="#191919">418</text>
+<text x="196" y="321" text-anchor="end" font-size="14" fill="#191919">Common host</text>
+<text x="196" y="339" text-anchor="end" font-size="12" fill="#666666">Zeek HTTP, 10,013 rows</text>
+<path d="M210 302h14.75a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-14.75z" fill="#257de0"/>
+<text x="235.75" y="313.5" font-size="12" font-weight="600" fill="#191919">15</text>
+<path d="M210 318h83.5a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-83.5z" fill="#f47230"/>
+<text x="304.5" y="329.5" font-size="12" fill="#191919">70</text>
+<path d="M210 334h47.25a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-47.25z" fill="#00b894"/>
+<text x="268.25" y="345.5" font-size="12" fill="#191919">41</text>
+<text x="196" y="387" text-anchor="end" font-size="14" fill="#191919">One connection id</text>
+<text x="196" y="405" text-anchor="end" font-size="12" fill="#666666">Zeek HTTP, 4 rows</text>
+<path d="M210 368h2.25a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-2.25z" fill="#257de0"/>
+<text x="223.25" y="379.5" font-size="12" font-weight="600" fill="#191919">5</text>
+<path d="M210 384h37.25a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-37.25z" fill="#f47230"/>
+<text x="258.25" y="395.5" font-size="12" fill="#191919">33</text>
+<path d="M210 400h37.25a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4h-37.25z" fill="#00b894"/>
+<text x="258.25" y="411.5" font-size="12" fill="#191919">33</text>
+<path d="M209.5 98V420" stroke="#d9d9d9"/></svg>
