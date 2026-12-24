@@ -19,6 +19,11 @@ A store is a set of immutable parts, a receive log, and a manifest that says whi
 
 Skeletons are discovered from quoting and delimiters, without a log-format definition.
 
+The map holds the words of all values in lower case, so one map serves searches with and without regard to case.
+Words also end at backslashes and behind the JSON escapes `\n`, `\r`, `\t` and `\u00XX`. Every filter records which rule it was
+made with. Filters from before store format 4 hold case-sensitive texts between delimiters; they stay as they are, also when
+parts are joined, and searches that such a filter cannot answer read the cells instead.
+
 ## Durability
 
 1. A batch is acknowledged only after it is synced to the receive log. Batches that arrive together share one sync.
@@ -37,7 +42,7 @@ This covers crashes and damaged files on one machine. Replication is not include
 
 ## Limits
 
-- Search works on text between delimiters. `find corp` does not find `corp.example`, field names are not searched, and part of an ISO timestamp is not found.
+- Search works on words, which end at delimiters and backslashes. `find corp` does not find `corp.example`, field names are not searched, and part of an ISO timestamp is not found.
 - Numbers and times are not in the filters, so searching for a bare number reads every cell.
 - The largest run had about 8,800 tiny cells, or 130 of normal size, so nothing here proves behaviour at petabyte scale. Disk and object-storage latency were not measured.
 - `find` has no substring, regular expression or range search. `search` has them.

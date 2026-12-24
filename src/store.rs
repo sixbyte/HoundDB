@@ -240,23 +240,39 @@ fn dep_cost(a: &[u32], na: usize, b: &[u32], limit: usize) -> Option<(Vec<u32>, 
 /// `hashes`: of the whole values, if they are known already.
 fn index_values(ty: Ty, v: &[&[u8]], hashes: &[u64], keys: &mut Keys) {
     // Timestamps and integers are range-like values, not identifiers: they stay out of the map.
-    let s = keys.seed;
+    let (s, mut low) = (keys.seed, vec![]);
     match ty {
         Ty::Time | Ty::IntDelta | Ty::IntPlane | Ty::Dec => {}
         Ty::Text => {
             // Hosts and path words repeat a lot: a small cache keeps most duplicates out of the key list.
             let mut recent = [0u64; 256];
             for (i, x) in v.iter().enumerate() {
-                for p in pieces(x).filter(|p| indexed(p)) {
-                    let h = if p.len() == x.len() && !hashes.is_empty() { hashes[i] } else { xxh3_64_with_seed(p, s) };
+                let y = lower(x, &mut low);
+                let known = !hashes.is_empty() && y.as_ptr() == x.as_ptr();
+                words(x, |a, b| {
+                    let p = &y[a..b];
+                    if !indexed(p) { return }
+                    let h = if known && p.len() == x.len() { hashes[i] } else { xxh3_64_with_seed(p, s) };
                     let r = &mut recent[h as usize & 255];
                     if *r != h { *r = h; keys.k.push(h) }
-                }
+                })
             }
         }
-        _ if !hashes.is_empty() => keys.k.extend_from_slice(hashes),
-        _ => keys.k.extend(v.iter().map(|x| xxh3_64_with_seed(x, s))),
+        _ if !hashes.is_empty() && !v.iter().any(|x| x.iter().any(u8::is_ascii_uppercase)) => keys.k.extend_from_slice(hashes),
+        _ => keys.k.extend(v.iter().map(|x| xxh3_64_with_seed(lower(x, &mut low), s))),
     }
+}
+/// The map knows words in lower case only, so that it serves searches with and without regard to case.
+fn lower<'a>(t: &'a [u8], buf: &'a mut Vec<u8>) -> &'a [u8] {
+    if !t.iter().any(u8::is_ascii_uppercase) { return t }
+    buf.clear();
+    buf.extend(t.iter().map(u8::to_ascii_lowercase));
+    buf
+}
+/// A piece of an ISO timestamp, in lower case. Such a value is stored as a time, which is not in the map.
+fn of_time(t: &[u8]) -> bool {
+    let like = |p: &[u8]| t.len() == p.len() && t.iter().zip(p).all(|(c, p)| if *p == b'0' { c.is_ascii_digit() } else { c == p });
+    like(b"0000-00-00t00") || like(b"00.000z")
 }
 /// Hashes use a random per-store seed, so log content cannot be crafted to collide.
 struct Keys { k: Vec<u64>, seed: u64 }
@@ -643,7 +659,8 @@ pub fn build(input: impl Read, dir: &Path, cell_bytes: usize, seed: u64, threads
 }
 
 fn write_dir(open_end: bool, seed: u64, cells: &[CellPos], segs: &[Seg]) -> Vec<u8> {
-    let mut d = vec![open_end as u8];
+    // 2: every filter says how its words were hashed.
+    let mut d = vec![open_end as u8 | 2];
     put_var(&mut d, seed);
     put_var(&mut d, cells.len() as u64);
     let mut prev = 0;
@@ -653,7 +670,7 @@ fn write_dir(open_end: bool, seed: u64, cells: &[CellPos], segs: &[Seg]) -> Vec<
     }
     put_var(&mut d, segs.len() as u64);
     for s in segs {
-        [s.m, s.off, s.runs.len() as u64].iter().for_each(|&x| put_var(&mut d, x));
+        [s.m, s.off, s.words as u64, s.runs.len() as u64].iter().for_each(|&x| put_var(&mut d, x));
         s.runs.iter().for_each(|r| { put_var(&mut d, r.0); put_var(&mut d, r.1) });
     }
     // Optional last section, so parts with and without it can be read by the same code.
@@ -673,8 +690,9 @@ fn write_dir(open_end: bool, seed: u64, cells: &[CellPos], segs: &[Seg]) -> Vec<
 }
 
 /// A run of cells whose filters share one bit-sliced table of `m` rows.
+/// `words`: it holds the lower-case `lexer::words`. Filters of earlier builds hold `lexer::pieces` as they were written.
 #[derive(Clone)]
-pub struct Seg { runs: Vec<(u64, u64)>, m: u64, off: u64 }
+pub struct Seg { runs: Vec<(u64, u64)>, m: u64, off: u64, words: bool }
 impl Seg {
     fn cells(&self) -> u64 { self.runs.iter().map(|r| r.1).sum() }
     fn width(&self) -> u64 { self.cells().div_ceil(8) }
@@ -695,7 +713,7 @@ fn flush_map(pend: &mut Vec<Vec<u64>>, npend: &mut usize, ncells: usize, segs: &
     for (c, ks) in pend.iter().enumerate() {
         for &k in ks { for b in probe(k, m) { f[b as usize * w + c / 8] |= 1 << (c % 8) } }
     }
-    segs.push(Seg { runs: vec![((ncells - pend.len()) as u64, pend.len() as u64)], m, off: fs.map.pos });
+    segs.push(Seg { runs: vec![((ncells - pend.len()) as u64, pend.len() as u64)], m, off: fs.map.pos, words: true });
     fs.map.write_all(&disk::to_pages(&f)).unwrap();
     pend.clear();
     *npend = 0;
@@ -750,10 +768,10 @@ impl Store {
         let c = Arc::get_mut(&mut s.core).unwrap();
         let p = &mut 1;
         let mut base = 0;
-        c.open_end = b[0] == 1;
+        c.open_end = b[0] & 1 == 1;
         c.seed = get_var(&b, p);
         c.cells = (0..get_var(&b, p)).map(|_| { base += get_var(&b, p); CellPos { base, rules: Blk { off: get_var(&b, p), len: get_var(&b, p) as u32, raw: get_var(&b, p) as u32, sum: get_var(&b, p) as u32 }, raw: 0, times: None } }).collect();
-        c.segs = (0..get_var(&b, p)).map(|_| { let (m, off, n) = (get_var(&b, p), get_var(&b, p), get_var(&b, p)); Seg { m, off, runs: (0..n).map(|_| (get_var(&b, p), get_var(&b, p))).collect() } }).collect();
+        c.segs = (0..get_var(&b, p)).map(|_| { let (m, off, words, n) = (get_var(&b, p), get_var(&b, p), b[0] & 2 > 0 && get_var(&b, p) == 1, get_var(&b, p)); Seg { m, off, words, runs: (0..n).map(|_| (get_var(&b, p), get_var(&b, p))).collect() } }).collect();
         if *p < b.len() { c.cells.iter_mut().for_each(|c| c.raw = get_var(&b, p)) }
         if *p < b.len() && get_var(&b, p) == fields::TIME_RULE {
             for c in &mut c.cells {
@@ -959,13 +977,22 @@ impl Store {
         }).map_err(|e| format!("cell {ci} of {e}"))
     }
 
-    /// Cells that may contain every one of `toks` (delimiter-free pieces).
-    pub fn candidates(&self, toks: &[&[u8]]) -> Vec<usize> {
-        let hs: Vec<u64> = toks.iter().filter(|t| indexed(t)).map(|t| xxh3_64_with_seed(t, self.seed)).collect();
-        if hs.is_empty() { return (0..self.cells.len()).collect() }
+    /// Cells that may contain every one of `toks`, in upper or lower case. `old`: what to look for in filters of earlier
+    /// builds, spelled as in the log; they do not know words next to a backslash. Nothing to look for: every cell.
+    pub fn candidates(&self, toks: &[&[u8]], old: &[&[u8]]) -> Vec<usize> {
+        let mut new = vec![];
+        for t in toks {
+            // Not `words`: what looks like an escape here may not be one in the log.
+            for p in t.split(|&c| is_edge(c)).filter(|p| !p.is_empty()) {
+                let p = p.to_ascii_lowercase();
+                if indexed(&p) && !of_time(&p) { new.push(xxh3_64_with_seed(&p, self.seed)) }
+            }
+        }
+        let old: Vec<u64> = old.iter().filter(|t| indexed(t)).map(|t| xxh3_64_with_seed(t, self.seed)).collect();
         let mut v = vec![];
         for s in &self.segs {
             let w = s.width();
+            let hs = if s.words { &new } else { &old };
             // A damaged filter must never hide a match: fall back to scanning the segment.
             let bits = guard(|| {
                 let mut bits = vec![255u8; w as usize];
@@ -983,7 +1010,7 @@ impl Store {
         v
     }
 
-    /// Lines that hold `q` between delimiters, plus the number of candidate cells and any damage.
+    /// Lines that hold `q` as words, plus the number of candidate cells and any damage.
     pub fn find(&self, q: &Query) -> (Vec<Vec<u8>>, usize, Vec<String>) {
         let mut out = vec![];
         let (n, bad) = self.find_between(q, 0, u64::MAX, |l| out.extend(l));
@@ -997,7 +1024,7 @@ impl Store {
     pub fn find_between(&self, q: &Query, from: u64, to: u64, mut each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) {
         // Nothing but delimiters, as in `Db::find`.
         if q.is_empty() { return (0, vec![]) }
-        let mut cand = self.candidates(&q.parts());
+        let mut cand = self.candidates(&q.parts(), &q.parts());
         if from > 0 || to < u64::MAX {
             // Parts written by older versions do not record cell sizes. Then there is nothing to skip by.
             let (mut at, mut first, mut end) = (0, 0, self.cell_count());
@@ -1289,12 +1316,12 @@ pub fn merge(src: &[Store], dir: &Path) -> Result<Built, String> {
             let got: [u8; 32] = sha2::Digest::finalize(h).into();
             if got != s.files.iter().find(|f| f.0 == "cells.bin").unwrap().2 { corrupt(format!("{}/cells.bin: checksum mismatch", s.name)) }
         }
-        let mut sizes: BTreeMap<u64, Vec<(usize, &Seg)>> = BTreeMap::new();
-        for (i, s) in src.iter().enumerate() { for g in &s.segs { sizes.entry(g.m).or_default().push((i, g)) } }
+        let mut sizes: BTreeMap<(u64, bool), Vec<(usize, &Seg)>> = BTreeMap::new();
+        for (i, s) in src.iter().enumerate() { for g in &s.segs { sizes.entry((g.m, g.words)).or_default().push((i, g)) } }
         let mut segs = vec![];
-        for (m, gs) in sizes {
+        for ((m, words), gs) in sizes {
             let runs = gs.iter().flat_map(|(i, g)| g.runs.iter().map(|r| (first[*i] + r.0, r.1))).collect();
-            let seg = Seg { runs, m, off: map.pos };
+            let seg = Seg { runs, m, off: map.pos, words };
             let w = seg.width() as usize;
             let mut pg = Pager { f: &mut map, buf: vec![], page: 0 };
             let step = ((1 << 20) / w).max(1) as u64;

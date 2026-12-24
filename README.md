@@ -108,7 +108,7 @@ The files, the order of writes and the behaviour after a crash are described in 
 
 - One machine only, without replication. A lost disk loses the store unless you keep a copy.
 - The receiver and the feed have **no authentication or encryption**. Keep them on localhost or behind a trusted proxy.
-- `find` looks for whole values between delimiters: `corp` does not find `corp.example`. `search` also has wildcards, regular expressions and ranges.
+- `find` looks for whole words between delimiters or backslashes: `corp` does not find `corp.example`. `search` also has wildcards, regular expressions and ranges.
 - Searching for a bare number reads every cell.
 - Nothing here proves behaviour at petabyte scale, or detection quality on real incidents.
 

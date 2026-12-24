@@ -38,7 +38,7 @@ A search is a filter followed by commands, joined with `|`. Without a command th
 
 | Form | Meaning |
 |---|---|
-| `198.51.100.77`, `"New-InboxRule"` | lines with this text between delimiters, as in `find` |
+| `198.51.100.77`, `"New-InboxRule"` | lines with this text as a word, as in `find`: between delimiters or backslashes, [see below](#words) |
 | `field=value`, `!=`, `<`, `<=`, `>`, `>=` | `=` and `!=` compare the text as it is written; the others compare numbers if both sides are numbers. `where` always does |
 | `host=cdn*` | `*` stands for any text |
 | `ip=10.0.0.0/8` | an address in this network, or this very text |
@@ -202,8 +202,10 @@ time = time
 
 ## Differences from SPL and limits
 
-- Values are **case-sensitive** unless `--ignore-case` is given; SPL always ignores case in searches. Ignoring case has to look into every cell if the value has letters, because the map of the store knows values only as they are written.
-- Cost of `--ignore-case`, 1.1 million sign-ins: a field with a rare value 17 → 23 ms, a user 39 → 41 ms, a rare text anywhere in the line 15 → 230 ms. The factor grows with the store, because the map cannot leave out cells any more.
+- Values are **case-sensitive** unless `--ignore-case` is given; SPL always ignores case in searches. Both can use the map of the store, which holds words in lower case.
+- <a id="words"></a>**Words** end at blanks, tabs, the characters `, { } [ ] ( ) : = / ? & ; | < > "` and backslashes. So `vssadmin.exe` finds `C:\Windows\vssadmin.exe`, also when JSON writes it as `C:\\Windows\\vssadmin.exe`, and `Subject` is found behind a line break that JSON writes as `\n`. The text itself is compared as it stands in the log, so a path of several folders needs the doubled backslashes of JSON; `field=value` compares the real value.
+- 31.9 million real log lines (27.8 GB, Splunk's BOTS v1), 4 threads: a rare word 0.05 to 0.1 s with or without `--ignore-case`. A word with `*` in it, such as `vssadm*.exe`, reads every cell: 35 s.
+- **Parts written before store format 4** know neither lower case nor words next to a backslash. `search` still finds everything in them, but reads every cell for a word: about 10 to 20 s for the same log. `find` uses their map as it is, and misses words next to a backslash there.
 - `dedup`, `first`, `last` and `list` follow the order of arrival, oldest first. SPL shows the newest first: write `sort -_time` in front, or use `latest`.
 - In expressions, a field name with `-` needs single quotes: `'user-agent'`.
 - `sort` has no limit of 10,000 rows. More than 5 million sorted rows, or distinct values in a few groups, is an error, never a partial answer. So are more than 5 million groups of `top`, `rare` and `timechart`; [`stats` has no such limit](#many-groups).
@@ -233,7 +235,7 @@ Medians, warm cache, against DuckDB on typed Parquet (the faster of two row-grou
 HoundDB is slower on the proxy log where columns with many different values must be decoded completely, bytes per user or host: about half as fast as DuckDB on one thread. The columns are stored once per shape of line, in 640 small pieces per column here, and unpacking those takes most of the time. `status per hour` is slower on one thread only.
 A search used at most 22 MB of memory in these tests; DuckDB used 71 to 131 MB, of which about 60 MB is an idle Python process with DuckDB.
 
-`tests/search.py` compares random searches with a plain Python evaluation, on sealed, unsealed and mixed stores.
+`tests/search.py` compares random searches with a plain Python evaluation, on sealed, unsealed and mixed stores. `tests/words.py` does so for words next to backslashes and in either case, and with the binary of an earlier build also for stores of the older format.
 
 ## 日本語
 
@@ -245,7 +247,7 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 
 | 書き方 | 意味 |
 |---|---|
-| `198.51.100.77`、`"New-InboxRule"` | 区切り文字で囲まれたこの文字列を含む行（`find` と同じ） |
+| `198.51.100.77`、`"New-InboxRule"` | この文字列を単語として含む行（`find` と同じ）。単語は区切り文字か `\` で終わる |
 | `field=value`、`!=`、`<`、`<=`、`>`、`>=` | `=` と `!=` は書かれたとおりの文字列で比較。ほかは、両方が数値なら数値として比較。`where` は常に後者 |
 | `host=cdn*` | `*` は任意の文字列 |
 | `ip=10.0.0.0/8` | このネットワークに含まれるアドレス、またはこの文字列そのもの |
@@ -345,8 +347,10 @@ SplunkのSPLと同じ名前・同じ意味の検索言語です（一部のみ�
 
 **SPLとの違いと制約**
 
-- `--ignore-case` がなければ、値の**大文字と小文字を区別します**（SPLの検索は常に区別しません）。区別しない検索では、値に英字があるとセルを読み飛ばせません。
-- `--ignore-case` の影響（サインイン113万件）：まれな値の項目の検索は17→23ms、ユーザーの検索は39→41ms、行全体からのまれな文字列の検索は15→230msです。セルを読み飛ばせないため、ストアが大きいほど差は広がります。
+- `--ignore-case` がなければ、値の**大文字と小文字を区別します**（SPLの検索は常に区別しません）。索引は小文字で単語を持つため、どちらでも索引を使えます。
+- **単語**は、空白、タブ、`, { } [ ] ( ) : = / ? & ; | < > "`、`\` で終わります。`vssadmin.exe` で `C:\Windows\vssadmin.exe` が見つかり、JSONで `C:\\Windows\\vssadmin.exe` と書かれていても同じです。JSONが `\n` と書く改行の直後の単語も見つかります。文字列そのものはログに書かれたとおりに比べるため、複数のフォルダーにまたがるパスは、JSONでは `\` を2つ重ねて指定します。`項目=値` は本来の値で比べます。
+- 実際のログ3,190万行（27.8GB、SplunkのBOTS v1）を4スレッドで検索した場合、まれな単語は `--ignore-case` の有無によらず0.05〜0.1秒です。`vssadm*.exe` のように途中に `*` がある単語は全セルを読み、35秒かかります。
+- **保存形式4より前に書かれたパート**の索引には、小文字の単語も `\` に隣り合う単語もありません。`search` はそれでも漏れなく見つけますが、単語の検索では全セルを読みます（同じログで約10〜20秒）。`find` は古い索引をそのまま使うため、そこでは `\` に隣り合う単語を見落とします。
 - `dedup`、`first`、`last`、`list` は到着順（古い順）です。SPLは新しい順なので、合わせるには前に `sort -_time` を書くか、`latest` を使います。
 - `sort` に1万行の上限はありません。並べ替える行、少数のグループ内の異なる値、`top`・`rare`・`timechart` のグループが500万を超えるとエラーになり、途中までの結果は返しません。`stats` のグループ数に上限はありません。
 - 集計後に存在しない列を指定するとエラーになります。

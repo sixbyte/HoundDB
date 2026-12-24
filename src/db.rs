@@ -3,9 +3,10 @@ use crate::{codec::*, disk::{self, guard, F}, store::{self, Built, Store}, wal};
 use std::{collections::BTreeMap, fs::File, io::{Read, Write}, path::{Path, PathBuf}, time::Duration};
 use xxhash_rust::xxh3::xxh3_64;
 
-/// Version 3 is written once old parts have been removed: builds that do not know `start` would give wrong positions.
-const FORMAT: u64 = 2;
-const FORMAT_START: u64 = 3;
+/// Version 4: parts whose map holds words in lower case (`Seg::words`). Builds that do not know it would miss matches.
+/// Versions 2 and 3 differ only in `start`, and are read as they are.
+const FORMAT: u64 = 4;
+const OLDEST: u64 = 2;
 const MAGIC: &[u8; 4] = b"RSM1";
 type FileRef = (String, u64, [u8; 32]);
 #[derive(Clone, Default)]
@@ -39,7 +40,7 @@ fn get_ref(b: &[u8], p: &mut usize) -> FileRef {
 impl Manifest {
     fn encode(&self) -> Vec<u8> {
         let mut o = MAGIC.to_vec();
-        [if self.start > 0 { FORMAT_START } else { FORMAT }, self.gen, self.seed, self.next_wal, self.receiving as u64, self.clients.len() as u64].iter().for_each(|&x| put_var(&mut o, x));
+        [FORMAT, self.gen, self.seed, self.next_wal, self.receiving as u64, self.clients.len() as u64].iter().for_each(|&x| put_var(&mut o, x));
         for (c, s) in &self.clients { put_var(&mut o, *c); put_var(&mut o, *s) }
         o.push(0); // reserved: earlier builds stored a reference to correlation state here
         put_var(&mut o, self.parts.len() as u64);
@@ -58,7 +59,7 @@ impl Manifest {
         if b.len() < 12 || b[b.len() - 8..] != xxh3_64(&b[..b.len() - 8]).to_le_bytes() || &b[..4] != MAGIC { return Err("checksum mismatch".into()) }
         let p = &mut 4;
         let v = get_var(b, p);
-        if v != FORMAT && v != FORMAT_START { return Err(format!("format version {v} is not supported (this build reads {FORMAT} and {FORMAT_START})")) }
+        if !(OLDEST..=FORMAT).contains(&v) { return Err(format!("format version {v} is not supported (this build reads {OLDEST} to {FORMAT})")) }
         let (gen, seed, next_wal) = (get_var(b, p), get_var(b, p), get_var(b, p));
         let receiving = get_var(b, p) == 1;
         let clients = (0..get_var(b, p)).map(|_| (get_var(b, p), get_var(b, p))).collect();

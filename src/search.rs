@@ -1288,22 +1288,32 @@ impl Job<'_> {
         (r, bad)
     }
 }
+fn look(st: &Store, words: &[&[u8]], old: &[&[u8]]) -> Option<Vec<usize>> { (!words.is_empty() || !old.is_empty()).then(|| st.candidates(words, old)) }
 /// Cells of a part that can hold a match, judged by the map alone. None: no statement.
 fn candidates(st: &Store, e: &Expr) -> Option<Vec<usize>> {
     match e {
         Expr::And(v) => v.iter().filter_map(|e| candidates(st, e)).reduce(|a, b| a.into_iter().filter(|x| b.binary_search(x).is_ok()).collect()),
         Expr::Or(v) => { let mut a: Vec<usize> = v.iter().map(|e| candidates(st, e)).collect::<Option<Vec<_>>>()?.concat(); a.sort_unstable(); a.dedup(); Some(a) }
         Expr::Test { field, test: Test::Is(v) | Test::Text(Op::Eq, v), .. } if !field.starts_with('_') => {
-            // JSON may spell these with an escape, and then the map knows them by another name.
-            if v.iter().any(|c| !c.is_ascii() || c.is_ascii_control() || br#"<>&'"\+=`"#.contains(c)) { return None }
             // Times are one value although they contain delimiters.
-            if parse_time(v).is_some() || v.iter().any(|&c| c == HOLE) { return None }
-            let mut t = vec![];
-            let mut from = 0;
-            for i in 0..=v.len() { if i == v.len() || is_delim(v[i]) { if i > from && v.get(i) != Some(&b'/') { t.push(&v[from..i]) } from = i + 1 } }
-            (!t.is_empty()).then(|| st.candidates(&t))
+            if parse_time(v).is_some() || v.contains(&HOLE) { return None }
+            let g = Glob::new(vec![G::Lit(v.clone())]);
+            let mut old = vec![];
+            // JSON may spell these with an escape, and then filters of earlier builds know them by another name.
+            if !v.iter().any(|c| !c.is_ascii() || c.is_ascii_control() || br#"<>&'"\+=`"#.contains(c)) {
+                let mut from = 0;
+                for i in 0..=v.len() { if i == v.len() || is_delim(v[i]) { if i > from && v.get(i) != Some(&b'/') { old.push(&v[from..i]) } from = i + 1 } }
+            }
+            look(st, &g.sure(), &old)
         }
-        Expr::Text(t) => { let q = Query::new(t); Some(st.candidates(&q.parts())) }
+        Expr::Test { field, test: Test::Like(g), .. } if !field.starts_with('_') && !g.g.is_empty() => {
+            if g.g.iter().any(|g| matches!(g, G::Lit(l) if l.contains(&HOLE))) { return None }
+            look(st, &g.sure(), &[])
+        }
+        // Filters of earlier builds do not know words next to a backslash. Nothing may be missing here, so those cells are read.
+        Expr::Text(t) => look(st, &Query::new(t).parts(), &[]),
+        Expr::Fold(w, all) => look(st, &all.as_ref().unwrap_or(w).sure(), &[]),
+        Expr::Word(w) => look(st, &w.sure(), &[]),
         Expr::Const(false) => Some(vec![]),
         _ => None,
     }
