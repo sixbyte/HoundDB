@@ -3,9 +3,8 @@
 
 pub const HOLE: u8 = 1;
 
-const fn delims() -> [bool; 256] {
+const fn table(d: &[u8]) -> [bool; 256] {
     let mut t = [false; 256];
-    let d = b" \t,{}[]():=/?&;|<>\"";
     let mut i = 0;
     while i < d.len() {
         t[d[i] as usize] = true;
@@ -13,13 +12,54 @@ const fn delims() -> [bool; 256] {
     }
     t
 }
-static DELIM: [bool; 256] = delims();
+static DELIM: [bool; 256] = table(b" \t,{}[]():=/?&;|<>\"");
+static EDGE: [bool; 256] = table(b" \t,{}[]():=/?&;|<>\"\\");
 pub fn is_delim(c: u8) -> bool { DELIM[c as usize] }
 /// The delimiter-free pieces of a value. These are the units of search.
 pub fn pieces(v: &[u8]) -> impl Iterator<Item = &[u8]> { v.split(|&c| DELIM[c as usize]).filter(|p| !p.is_empty()) }
-/// Does `t` occur in `v` with a delimiter or the edge of `v` on both sides? An empty `t` is nowhere.
+/// Words end at delimiters and at backslashes: `C:\Windows\cmd.exe`, and JSON text such as `C:\\Windows` or `one\ntwo`.
+/// The backslash is no delimiter for the lexer, so it does not change how lines are stored.
+pub fn is_edge(c: u8) -> bool { EDGE[c as usize] }
+/// Length of the rest of a JSON escape that stands at `i`, behind its backslash: `n`, `r`, `t` or `u00XX` (ASCII).
+/// In a log that is not JSON this may be the start of a word (`C:\new`), so it never replaces the word itself.
+fn escape(v: &[u8], i: usize) -> usize {
+    let n = match v[i..] {
+        [b'n' | b'r' | b't', ..] => 1,
+        [b'u', b'0', b'0', b'0'..=b'7', x, ..] if x.is_ascii_hexdigit() => 5,
+        _ => return 0,
+    };
+    // `\\n` is an escaped backslash and the letter n.
+    if v[..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1 { n } else { 0 }
+}
+/// Can a word start at `i`?
+pub fn opens(v: &[u8], i: usize) -> bool { i == 0 || is_edge(v[i - 1]) || escape(v, i - 1) == 1 || (i >= 5 && escape(v, i - 5) == 5) }
+/// Can a word end before `i`?
+pub fn closes(v: &[u8], i: usize) -> bool { i == v.len() || is_edge(v[i]) }
+/// Every text without edges inside that `holds` finds in `v`, as (start, end). These are the entries of the map.
+pub fn words(v: &[u8], mut f: impl FnMut(usize, usize)) {
+    let mut s = 0;
+    while s < v.len() {
+        let e = v[s..].iter().position(|&c| EDGE[c as usize]).map_or(v.len(), |n| s + n);
+        if e > s {
+            f(s, e);
+            let n = if s > 0 && v[s - 1] == b'\\' { escape(v, s) } else { 0 };
+            if n > 0 && s + n < e { f(s + n, e) }
+        }
+        s = e + 1;
+    }
+}
+/// Does `t` occur in `v` as a word or a sequence of words? An empty `t` is nowhere.
 pub fn holds(v: &[u8], t: &[u8]) -> bool {
-    !t.is_empty() && memchr::memmem::find_iter(v, t).any(|i| (i == 0 || is_delim(v[i - 1]) || is_delim(t[0])) && (i + t.len() == v.len() || is_delim(v[i + t.len()]) || is_delim(t[t.len() - 1])))
+    if t.is_empty() { return false }
+    let (first, last, find) = (is_edge(t[0]), is_edge(t[t.len() - 1]), memchr::memmem::Finder::new(t));
+    let mut from = 0;
+    // Occurrences may overlap, and only a later one may be a word.
+    while let Some(i) = find.find(&v[from..]) {
+        let i = from + i;
+        if (first || opens(v, i)) && (last || closes(v, i + t.len())) { return true }
+        from = i + 1;
+    }
+    false
 }
 /// Lines with this many tabs are tab-separated: fields may contain spaces and quotes.
 const TABS: usize = 4;

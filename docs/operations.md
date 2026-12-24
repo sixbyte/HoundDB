@@ -4,7 +4,7 @@
 
 The examples continue the [quick start](../README.md#quick-start).
 
-Contents: [Ingesting files](#ingesting-files) · [Receiving logs](#receiving-logs) · [Removing old logs](#removing-old-logs) · [Full disk](#full-disk) · [Passing logs on](#passing-logs-on) · [Checking and repairing](#checking-and-repairing)
+Contents: [Ingesting files](#ingesting-files) · [Receiving logs](#receiving-logs) · [Removing old logs](#removing-old-logs) · [Full disk](#full-disk) · [Passing logs on](#passing-logs-on) · [Changing the version](#changing-the-version) · [Checking and repairing](#checking-and-repairing)
 
 ## Ingesting files
 
@@ -54,6 +54,10 @@ $H tail 127.0.0.1:7001 [position|end] [store_id]
 ```
 
 The protocol and the rules for a reader are in [feed.md](feed.md). The feed has no authentication or encryption either, and it gives every log to whoever can connect.
+
+## Changing the version
+
+Stores of format 2 and 3 are read as they are, without converting them. As soon as this version adds to a store, or joins or removes parts, the store has format 4, and earlier versions refuse to open it. To be able to go back, copy the store first. Words in old parts are [searched more slowly](search.md#words).
 
 ## Checking and repairing
 

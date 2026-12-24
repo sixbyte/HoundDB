@@ -1,5 +1,5 @@
 //! The search language: a subset of SPL with the same names and meaning. See `docs/search.md`.
-use crate::{codec::parse_int, eval::{self, Net, Span, E, F}, fields::{parse_when, zone_offset}, lexer::is_delim, search::V, store::Query};
+use crate::{codec::parse_int, eval::{self, Net, Span, E, F}, fields::{parse_when, zone_offset}, lexer::{closes, is_edge, opens}, search::V, store::Query};
 use std::cmp::Ordering;
 
 // ---------------------------------------------------------------- values
@@ -108,17 +108,43 @@ pub struct Word { parts: Vec<Vec<u8>>, open: bool, end: bool, fold: bool }
 impl Word {
     /// This text between delimiters, in upper or lower case.
     pub fn folded(t: &[u8]) -> Word { Word { parts: vec![t.to_ascii_lowercase()], open: false, end: false, fold: true } }
-    pub fn matches(&self, v: &[u8]) -> bool { if self.fold { self.exact(&v.to_ascii_lowercase()) } else { self.exact(v) } }
-    fn exact(&self, v: &[u8]) -> bool {
+    pub fn matches(&self, v: &[u8]) -> bool { if self.fold { self.exact(&v.to_ascii_lowercase(), v) } else { self.exact(v, v) } }
+    /// `raw`: the same text as in the log, where `\N` is no escape.
+    fn exact(&self, v: &[u8], raw: &[u8]) -> bool {
         let (first, last) = (&self.parts[0], self.parts.last().unwrap());
-        let left = |i: usize| self.open || i == 0 || is_delim(v[i - 1]) || is_delim(first[0]);
-        let right = |e: usize| self.end || e == v.len() || is_delim(v[e]) || is_delim(last[last.len() - 1]);
+        let left = |i: usize| self.open || is_edge(first[0]) || opens(raw, i);
+        let right = |e: usize| self.end || is_edge(last[last.len() - 1]) || closes(raw, e);
         if self.parts.len() == 1 { return memchr::memmem::find_iter(v, first).any(|i| left(i) && right(i + first.len())) || overlaps(v, first, &left, &right) }
         let Some(i) = (0..v.len()).find(|&i| v[i..].starts_with(first) && left(i)) else { return false };
         let mut at = i + first.len();
         for p in &self.parts[1..self.parts.len() - 1] { match memchr::memmem::find(&v[at..], p) { Some(x) => at += x + p.len(), None => return false } }
         (at..v.len()).any(|i| v[i..].starts_with(last) && right(i + last.len()))
     }
+}
+/// The words that every match contains.
+impl Word {
+    pub fn sure(&self) -> Vec<&[u8]> {
+        let n = self.parts.len() - 1;
+        self.parts.iter().enumerate().flat_map(|(i, p)| sure(p, i == 0 && !self.open, i == n && !self.end)).collect()
+    }
+}
+impl Glob {
+    /// The same for a field. Words that JSON may spell with an escape are left out.
+    pub fn sure(&self) -> Vec<&[u8]> {
+        let n = self.g.len() - 1;
+        let plain = |w: &&[u8]| !w.iter().any(|c| !c.is_ascii() || c.is_ascii_control() || b"'+`".contains(c));
+        self.g.iter().enumerate().flat_map(|(i, g)| match g { G::Lit(l) => sure(l, i == 0, i == n), _ => vec![] }).filter(plain).collect()
+    }
+}
+/// Words of `t`, without those at its ends if the text may go on there.
+fn sure(t: &[u8], left: bool, right: bool) -> Vec<&[u8]> {
+    let (mut v, mut s) = (vec![], 0);
+    for e in 0..=t.len() {
+        if !closes(t, e) { continue }
+        if e > s && (s > 0 || left) && (e < t.len() || right) { v.push(&t[s..e]) }
+        s = e + 1;
+    }
+    v
 }
 /// `find_iter` skips overlapping occurrences, of which only a later one may be delimited.
 fn overlaps(v: &[u8], t: &[u8], left: &dyn Fn(usize) -> bool, right: &dyn Fn(usize) -> bool) -> bool {
