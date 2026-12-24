@@ -7,6 +7,10 @@ use crate::{codec::parse_dec, lexer::{is_delim, parse_time, HOLE}};
 pub const TIME_RULE: u64 = 1;
 const TIME_KEYS: [&str; 10] = ["time", "timestamp", "@timestamp", "_time", "ts", "eventTime", "CreationTime", "TimeGenerated", "TimeCreated", "datetime"];
 
+/// Whether the time ranges of the cells also hold for a reader that takes the time from the first of `keys` that a JSON
+/// line has. Otherwise a line may have another time for it than it has here.
+pub fn same_time<S: AsRef<str>>(keys: &[S]) -> bool { !keys.is_empty() && keys.len() <= TIME_KEYS.len() && keys.iter().zip(TIME_KEYS).all(|(a, b)| a.as_ref() == b) }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Piece { Lit(Vec<u8>), Hole(usize) }
 /// Where the value of a field comes from.
