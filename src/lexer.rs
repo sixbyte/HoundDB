@@ -48,19 +48,28 @@ pub fn words(v: &[u8], mut f: impl FnMut(usize, usize)) {
         s = e + 1;
     }
 }
-/// Does `t` occur in `v` as a word or a sequence of words? An empty `t` is nowhere.
-pub fn holds(v: &[u8], t: &[u8]) -> bool {
-    if t.is_empty() { return false }
-    let (first, last, find) = (is_edge(t[0]), is_edge(t[t.len() - 1]), memchr::memmem::Finder::new(t));
-    let mut from = 0;
-    // Occurrences may overlap, and only a later one may be a word.
-    while let Some(i) = find.find(&v[from..]) {
-        let i = from + i;
-        if (first || opens(v, i)) && (last || closes(v, i + t.len())) { return true }
-        from = i + 1;
+/// A text to look for, prepared once: that takes longer than searching a short value.
+pub struct Term { text: Vec<u8>, first: bool, last: bool, find: memchr::memmem::Finder<'static> }
+impl Term {
+    pub fn new(t: &[u8]) -> Term { Term { text: t.to_vec(), first: t.first().is_some_and(|&c| is_edge(c)), last: t.last().is_some_and(|&c| is_edge(c)), find: memchr::memmem::Finder::new(t).into_owned() } }
+    /// Where the text occurs, as a word or not. Occurrences do not overlap.
+    pub fn places<'a>(&'a self, v: &'a [u8]) -> impl Iterator<Item = usize> + 'a { self.find.find_iter(v) }
+    pub fn find(&self, v: &[u8]) -> Option<usize> { self.find.find(v) }
+    /// Does it occur in `v` as a word or a sequence of words? An empty text is nowhere.
+    pub fn within(&self, v: &[u8]) -> bool {
+        if self.text.is_empty() || v.len() < self.text.len() { return false }
+        let mut from = 0;
+        // Occurrences may overlap, and only a later one may be a word.
+        while let Some(i) = self.find.find(&v[from..]) {
+            let i = from + i;
+            if (self.first || opens(v, i)) && (self.last || closes(v, i + self.text.len())) { return true }
+            from = i + 1;
+        }
+        false
     }
-    false
 }
+/// `Term::within` for a single use.
+pub fn holds(v: &[u8], t: &[u8]) -> bool { Term::new(t).within(v) }
 /// Lines with this many tabs are tab-separated: fields may contain spaces and quotes.
 const TABS: usize = 4;
 fn tabbed(l: &[u8]) -> bool { memchr::memchr_iter(b'\t', l).take(TABS).count() == TABS }
@@ -76,6 +85,25 @@ pub enum Lexed {
     /// Valid, but contains an unpaired quote, so the skeleton must not drive `lex_as`.
     Odd,
     Clean,
+}
+
+/// The next `"` from `i` on that no backslash precedes, or a place behind the end.
+#[inline]
+fn quote(l: &[u8], mut i: usize) -> usize {
+    const ONES: u64 = u64::MAX / 255;
+    // Eight bytes at a time: is one of them the byte `c`?
+    let has = |w: u64, c: u8| { let x = w ^ (ONES * c as u64); x.wrapping_sub(ONES) & !x & (ONES << 7) };
+    while i < l.len() {
+        if let Some(w) = l.get(i..i + 8) {
+            let w = u64::from_le_bytes(w.try_into().unwrap());
+            // The lowest hit is exact, only those above it may be wrong.
+            let m = has(w, b'"') | has(w, b'\\');
+            if m == 0 { i += 8; continue }
+            i += m.trailing_zeros() as usize / 8;
+        }
+        match l[i] { b'"' => return i, b'\\' => i += 2, _ => i += 1 }
+    }
+    i
 }
 
 /// Appends the skeleton to `skel` and token ranges (relative to `line`) to `toks`.
@@ -100,10 +128,7 @@ pub fn lex(line: &[u8], skel: &mut Vec<u8>, toks: &mut Vec<(u32, u32)>) -> Lexed
             return Lexed::Raw;
         }
         if c == b'"' {
-            let mut j = i + 1;
-            while j < n && line[j] != b'"' {
-                j += if line[j] == b'\\' { 2 } else { 1 };
-            }
+            let j = quote(line, i + 1);
             if j >= n {
                 out = Lexed::Odd;
                 skel.push(c);
@@ -111,7 +136,7 @@ pub fn lex(line: &[u8], skel: &mut Vec<u8>, toks: &mut Vec<(u32, u32)>) -> Lexed
                 continue;
             }
             if j + 1 < n && line[j + 1] == b':' {
-                if line[i..=j].contains(&HOLE) {
+                if memchr::memchr(HOLE, &line[i..=j]).is_some() {
                     return Lexed::Raw;
                 }
                 skel.extend_from_slice(&line[i..=j]);
@@ -167,9 +192,7 @@ pub fn lex_as(line: &[u8], shape: &Shape, toks: &mut Vec<(u32, u32)>) -> bool {
         if shape.tabs {
             i = memchr::memchr(b'\t', &line[i..]).map_or(n, |x| i + x);
         } else if l.last() == Some(&b'"') && next.first() == Some(&b'"') {
-            while i < n && line[i] != b'"' {
-                i += if line[i] == b'\\' { 2 } else { 1 };
-            }
+            i = quote(line, i);
             if i >= n {
                 return false;
             }
@@ -254,4 +277,20 @@ pub fn write_time(ms: i64, out: &mut Vec<u8>) {
     put(17, 2, r / 1000 % 60);
     put(20, 3, r % 1000);
     out.extend_from_slice(&b);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quotes_are_found_like_one_byte_at_a_time() {
+        let mut x = 1u64;
+        for _ in 0..200_000 {
+            let mut next = |n: u64| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (x >> 33) % n };
+            let l: Vec<u8> = (0..next(40)).map(|_| b"\"\\#]!\x01\x80\xa2\xdcabcdefgh"[next(17) as usize]).collect();
+            let from = next(4) as usize;
+            let mut i = from;
+            while i < l.len() && l[i] != b'"' { i += if l[i] == b'\\' { 2 } else { 1 } }
+            assert_eq!(super::quote(&l, from), i, "{l:?}");
+        }
+    }
 }

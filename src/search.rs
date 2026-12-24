@@ -1929,7 +1929,7 @@ fn execute(db: &Db, prog: &Program, o: &Options, deadline: Option<Instant>, inne
             job.units.push(Unit { src: Where::Cell(i, ci), at: here, in_time, times: t.map(|t| (t.min, t.max)) });
         }
     }
-    for (at, t) in db.unsealed() {
+    for &(at, ref t) in db.unsealed()? {
         let k = job.tails.len();
         job.tails.push(t);
         let mut a = 0;

@@ -1080,7 +1080,7 @@ impl Store {
     /// Entries of each shared dictionary that hold the text. Each is searched once, however many columns use it.
     fn entries(&self, c: &Rules, nd: &Needle) -> Vec<Vec<u32>> {
         c.classes.iter().map(|k| match &k.inline {
-            Some(v) => (0..v.len() as u32).filter(|&i| holds(&v[i as usize], &nd.text)).collect(),
+            Some(v) => (0..v.len() as u32).filter(|&i| nd.word.within(&v[i as usize])).collect(),
             None if nd.possible(k.vals.ty, k.vals.param) => nd.search(k.vals.ty, k.vals.param, &self.blk(k.vals.blk), k.vals.n as usize, false),
             None => vec![],
         }).collect()
@@ -1090,7 +1090,7 @@ impl Store {
         let mut hit: Vec<u32> = vec![];
         for (i, k) in g.cols.iter().enumerate() {
             match k {
-                Col::Const(v) => if holds(v, &nd.text) { return (0..g.rows).collect() },
+                Col::Const(v) => if nd.word.within(v) { return (0..g.rows).collect() },
                 Col::Plain(r) => if nd.possible(r.ty, r.param) { hit.extend(nd.search(r.ty, r.param, &self.blk(r.blk), r.n as usize, false)) },
                 Col::TimeRel { .. } => if let Some(x) = parse_int(&nd.text) {
                     hit.extend(self.time_rel(g, k, g.rows as usize).into_iter().enumerate().filter(|&(_, t)| t == x as i64).map(|(i, _)| i as u32));
@@ -1246,25 +1246,27 @@ impl View<'_> {
 
 /// A search text. Columns are searched for its most selective piece; if the text spans several
 /// pieces, the complete line is checked afterwards.
-pub struct Query { pub text: Vec<u8>, needle: Needle, whole: bool }
+pub struct Query { pub text: Vec<u8>, line: Term, needle: Needle, whole: bool }
 impl Query {
     pub fn new(t: &[u8]) -> Query {
         // An ISO timestamp is one value although it contains ':'.
         let whole = parse_time(t).is_some() || !t.iter().any(|&c| is_delim(c));
         let best = if whole { t } else { pieces(t).max_by_key(|p| (indexed(p), p.len())).unwrap_or(b"") };
-        Query { text: t.to_vec(), needle: Needle::new(best), whole }
+        Query { text: t.to_vec(), line: Term::new(t), needle: Needle::new(best), whole }
     }
     pub fn is_empty(&self) -> bool { self.needle.text.is_empty() }
     /// The piece that is looked for in the columns.
     pub fn best(&self) -> &[u8] { &self.needle.text }
     pub fn parts(&self) -> Vec<&[u8]> { if self.whole { vec![&self.text] } else { pieces(&self.text).collect() } }
-    fn confirm(&self, l: &[u8]) -> bool { self.whole || holds(l, &self.text) }
+    fn confirm(&self, l: &[u8]) -> bool { self.whole || self.line.within(l) }
     /// The same test for a line that is not in a cell.
     pub fn line(&self, l: &[u8]) -> bool {
         let mut h = false;
-        if self.confirm(l) { for_tokens(l, |t| h |= holds(t, &self.needle.text)) }
+        if self.confirm(l) { for_tokens(l, |t| h = h || self.needle.word.within(t)) }
         h
     }
+    /// Where the text occurs in `b`, as a word or not: only a line with such a place can match.
+    pub fn places<'a>(&'a self, b: &'a [u8]) -> impl Iterator<Item = usize> + 'a { self.line.places(b) }
 }
 
 pub fn sha256(b: &[u8]) -> [u8; 32] { use sha2::Digest; sha2::Sha256::digest(b).into() }
