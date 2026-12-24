@@ -1021,7 +1021,11 @@ impl Store {
     /// Like `find`, handing out the lines of one cell at a time, so that a common text does not need memory for
     /// every line that contains it. Cells that end at or before offset `from` of this part are skipped, and so are
     /// those that begin at or behind `to`. Returns the number of cells opened, and what was damaged.
-    pub fn find_between(&self, q: &Query, from: u64, to: u64, mut each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) {
+    pub fn find_between(&self, q: &Query, from: u64, to: u64, each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) { self.find_when(q, from, to, None, each) }
+    /// `find_between`, without the cells that hold no line of this time (milliseconds, both ends included). The other cells
+    /// are searched completely, so lines of other times are handed out as well. Times are those of `fields::time_hole`;
+    /// cells with a line that has none are always searched.
+    pub fn find_when(&self, q: &Query, from: u64, to: u64, when: Option<(i64, i64)>, mut each: impl FnMut(Vec<Vec<u8>>)) -> (usize, Vec<String>) {
         // Nothing but delimiters, as in `Db::find`.
         if q.is_empty() { return (0, vec![]) }
         let mut cand = self.candidates(&q.parts(), &q.parts());
@@ -1036,6 +1040,7 @@ impl Store {
             }
             cand.retain(|&ci| ci >= first && ci < end);
         }
+        if let Some((a, b)) = when { cand.retain(|&ci| self.cell_times(ci).is_none_or(|t| t.untimed > 0 || t.max >= a && t.min <= b)) }
         let mut bad = vec![];
         for &ci in &cand {
             let mut out = vec![];
