@@ -17,9 +17,9 @@ static DELIM: [bool; 256] = delims();
 pub fn is_delim(c: u8) -> bool { DELIM[c as usize] }
 /// The delimiter-free pieces of a value. These are the units of search.
 pub fn pieces(v: &[u8]) -> impl Iterator<Item = &[u8]> { v.split(|&c| DELIM[c as usize]).filter(|p| !p.is_empty()) }
-/// Does `t` occur in `v` with a delimiter or the edge of `v` on both sides?
+/// Does `t` occur in `v` with a delimiter or the edge of `v` on both sides? An empty `t` is nowhere.
 pub fn holds(v: &[u8], t: &[u8]) -> bool {
-    memchr::memmem::find_iter(v, t).any(|i| (i == 0 || is_delim(v[i - 1]) || is_delim(t[0])) && (i + t.len() == v.len() || is_delim(v[i + t.len()]) || is_delim(t[t.len() - 1])))
+    !t.is_empty() && memchr::memmem::find_iter(v, t).any(|i| (i == 0 || is_delim(v[i - 1]) || is_delim(t[0])) && (i + t.len() == v.len() || is_delim(v[i + t.len()]) || is_delim(t[t.len() - 1])))
 }
 /// Lines with this many tabs are tab-separated: fields may contain spaces and quotes.
 const TABS: usize = 4;
